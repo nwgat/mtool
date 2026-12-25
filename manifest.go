@@ -95,6 +95,13 @@ type hashFlight struct {
 	err   error
 }
 
+type pendingFile struct {
+	rel      string
+	fullPath string
+	size     int64
+	mtime    int64
+}
+
 type manifestBuilder struct {
 	root      string
 	cachePath string
@@ -102,6 +109,8 @@ type manifestBuilder struct {
 	mu        sync.Mutex
 	cache     map[string]hashCacheEntry
 	inflight  map[string]*hashFlight
+	bgMu      sync.Mutex
+	bgRunning bool
 }
 
 func newManifestBuilder(root string) (*manifestBuilder, error) {
@@ -199,6 +208,123 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 	}
 	etag := `"` + hex.EncodeToString(etagHash.Sum(nil)) + `"`
 	return entries, etag, nil
+}
+
+// buildFast scans the directory and returns the manifest immediately using only
+// cached hashes. Any uncached files are returned in pending so they can be hashed
+// in the background without blocking client downloads.
+func (m *manifestBuilder) buildFast() ([]FileEntry, string, []pendingFile, error) {
+	m.buildMu.Lock()
+	defer m.buildMu.Unlock()
+
+	var entries []FileEntry
+	var pending []pendingFile
+	seen := make(map[string]struct{})
+
+	err := filepath.WalkDir(m.root, func(fullPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			log.Printf("walk error: %s: %v", filepath.Base(fullPath), walkErr)
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			log.Printf("stat error: %s: %v", filepath.Base(fullPath), err)
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		relOS, err := filepath.Rel(m.root, fullPath)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(relOS)
+		if isInternalFile(relSlash) {
+			return nil
+		}
+
+		size := info.Size()
+		mtime := info.ModTime().UnixNano()
+		seen[relSlash] = struct{}{}
+
+		sum, ok := m.getCachedHash(relSlash, size, mtime)
+		if !ok {
+			pending = append(pending, pendingFile{
+				rel:      relSlash,
+				fullPath: fullPath,
+				size:     size,
+				mtime:    mtime,
+			})
+		}
+
+		entries = append(entries, FileEntry{
+			Path:  relSlash,
+			Size:  size,
+			Mtime: mtime,
+			Hash:  sum,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, "", nil, err
+	}
+
+	if pruned := m.pruneCache(seen); pruned > 0 {
+		if err := m.saveCache(); err != nil {
+			log.Printf("cache: failed to save %s: %v", filepath.Base(m.cachePath), err)
+		}
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Path < entries[j].Path
+	})
+
+	etagHash := newFastHasher()
+	for _, e := range entries {
+		fmt.Fprintf(etagHash, "%s\x00%d\x00%d\x00%s\n", e.Path, e.Size, e.Mtime, e.Hash)
+	}
+	etag := `"` + hex.EncodeToString(etagHash.Sum(nil)) + `"`
+	return entries, etag, pending, nil
+}
+
+func (m *manifestBuilder) ensureBackgroundHash(files []pendingFile) {
+	if len(files) == 0 {
+		return
+	}
+	m.bgMu.Lock()
+	if m.bgRunning {
+		m.bgMu.Unlock()
+		return
+	}
+	m.bgRunning = true
+	m.bgMu.Unlock()
+
+	go func() {
+		defer func() {
+			m.bgMu.Lock()
+			m.bgRunning = false
+			m.bgMu.Unlock()
+		}()
+		hashed := 0
+		for i, pf := range files {
+			_, computed, err := m.getOrHashFile(pf.rel, pf.fullPath, pf.size, pf.mtime, i+1)
+			if err != nil {
+				continue
+			}
+			if computed {
+				hashed++
+				if err := m.saveCache(); err != nil {
+					log.Printf("cache: failed to save %s: %v", filepath.Base(m.cachePath), err)
+				}
+			}
+		}
+		if hashed > 0 {
+			log.Printf("finished hashing %d file(s) (cached to %s)", hashed, filepath.Base(m.cachePath))
+		}
+	}()
 }
 
 func (m *manifestBuilder) getCachedHash(rel string, size, mtime int64) (string, bool) {
