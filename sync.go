@@ -502,23 +502,29 @@ func decideAction(dest string, entry FileEntry, onConflict string, localCache *m
 	}
 	if info.Size() == entry.Size {
 		mtime := info.ModTime().UnixNano()
-		var sum string
-		var ok bool
-		if localCache != nil {
-			sum, ok = localCache.getCachedHash(dest, info.Size(), mtime)
-		}
-		if !ok {
-			sum, err = hashFile(dest)
-			if err != nil {
-				return "", "", false, err
+		if entry.Hash == "" {
+			if mtime == entry.Mtime {
+				return "skip", dest, cacheDirty, nil
 			}
+		} else {
+			var sum string
+			var ok bool
 			if localCache != nil {
-				localCache.setCachedHash(dest, info.Size(), mtime, sum)
-				cacheDirty = true
+				sum, ok = localCache.getCachedHash(dest, info.Size(), mtime)
 			}
-		}
-		if sum == entry.Hash {
-			return "skip", dest, cacheDirty, nil
+			if !ok {
+				sum, err = hashFile(dest)
+				if err != nil {
+					return "", "", false, err
+				}
+				if localCache != nil {
+					localCache.setCachedHash(dest, info.Size(), mtime, sum)
+					cacheDirty = true
+				}
+			}
+			if sum == entry.Hash {
+				return "skip", dest, cacheDirty, nil
+			}
 		}
 	}
 
@@ -530,27 +536,36 @@ func decideAction(dest string, entry FileEntry, onConflict string, localCache *m
 		if len(short) > 8 {
 			short = short[:8]
 		}
+		if short == "" {
+			short = fmt.Sprintf("%d", entry.Mtime)
+		}
 		ext := filepath.Ext(dest)
 		base := strings.TrimSuffix(dest, ext)
 		versioned := base + "." + short + ext
 		if vInfo, err := os.Stat(versioned); err == nil && vInfo.Size() == entry.Size {
 			vMtime := vInfo.ModTime().UnixNano()
-			var sum string
-			var ok bool
-			if localCache != nil {
-				sum, ok = localCache.getCachedHash(versioned, vInfo.Size(), vMtime)
-			}
-			if !ok {
-				if h, herr := hashFile(versioned); herr == nil {
-					sum = h
-					if localCache != nil {
-						localCache.setCachedHash(versioned, vInfo.Size(), vMtime, sum)
-						cacheDirty = true
+			if entry.Hash == "" {
+				if vMtime == entry.Mtime {
+					return "skip", versioned, cacheDirty, nil
+				}
+			} else {
+				var sum string
+				var ok bool
+				if localCache != nil {
+					sum, ok = localCache.getCachedHash(versioned, vInfo.Size(), vMtime)
+				}
+				if !ok {
+					if h, herr := hashFile(versioned); herr == nil {
+						sum = h
+						if localCache != nil {
+							localCache.setCachedHash(versioned, vInfo.Size(), vMtime, sum)
+							cacheDirty = true
+						}
 					}
 				}
-			}
-			if sum == entry.Hash {
-				return "skip", versioned, cacheDirty, nil
+				if sum == entry.Hash {
+					return "skip", versioned, cacheDirty, nil
+				}
 			}
 		}
 		return "download", versioned, cacheDirty, nil
@@ -813,14 +828,16 @@ func downloadSegmented(
 		return resumed, err
 	}
 
-	got, err := hashFile(partPath)
-	if err != nil {
-		return resumed, err
-	}
-	if entry.Hash != "" && got != entry.Hash {
-		_ = os.Remove(partPath)
-		_ = os.Remove(statePath)
-		return resumed, fmt.Errorf("hash mismatch: got %s want %s", got, entry.Hash)
+	if entry.Hash != "" {
+		got, err := hashFile(partPath)
+		if err != nil {
+			return resumed, err
+		}
+		if got != entry.Hash {
+			_ = os.Remove(partPath)
+			_ = os.Remove(statePath)
+			return resumed, fmt.Errorf("hash mismatch: got %s want %s", got, entry.Hash)
+		}
 	}
 
 	if err := finalizePart(partPath, dest, entry.Mtime); err != nil {

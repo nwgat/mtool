@@ -157,12 +157,15 @@ func newServerHandlerWithCache(dir, cachePath string, watchInterval time.Duratio
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /manifest.json", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		log.Printf("%s requested file list (scanning/hashing...)", r.RemoteAddr)
-		entries, etag, err := mb.build()
+		log.Printf("%s requested file list", r.RemoteAddr)
+		entries, etag, pending, err := mb.buildFast()
 		if err != nil {
 			log.Printf("file list error for %s: %v", r.RemoteAddr, err)
 			http.Error(w, "failed to build manifest: "+err.Error(), http.StatusInternalServerError)
 			return
+		}
+		if len(pending) > 0 {
+			mb.ensureBackgroundHash(pending)
 		}
 		w.Header().Set("ETag", etag)
 		if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
@@ -170,7 +173,11 @@ func newServerHandlerWithCache(dir, cachePath string, watchInterval time.Duratio
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
-		log.Printf("%s sent file list (%d files, %s)", r.RemoteAddr, len(entries), time.Since(start).Round(10*time.Millisecond))
+		if len(pending) > 0 {
+			log.Printf("%s sent file list (%d files, %d pending hash, %s)", r.RemoteAddr, len(entries), len(pending), time.Since(start).Round(10*time.Millisecond))
+		} else {
+			log.Printf("%s sent file list (%d files, %s)", r.RemoteAddr, len(entries), time.Since(start).Round(10*time.Millisecond))
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(entries); err != nil {
 			log.Printf("write file list error for %s: %v", r.RemoteAddr, err)
@@ -263,18 +270,23 @@ func newServerHandlerWithCache(dir, cachePath string, watchInterval time.Duratio
 			return
 		}
 
-		// Provide a stable ETag based on file hash so segmented downloads can send If-Range.
-		sum, computed, err := mb.getOrHashFile(rel, full, info.Size(), info.ModTime().UnixNano(), 0)
-		if err != nil {
-			http.Error(w, "hash failed: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		if computed {
-			if err := mb.saveCache(); err != nil {
-				log.Printf("cache: failed to save %s: %v", mb.cachePath, err)
+		// Provide a stable ETag based on file hash when already cached so segmented downloads can send If-Range.
+		// Only block to compute the hash if the client actually sent If-Range and it isn't cached yet.
+		if sum, ok := mb.getCachedHash(rel, info.Size(), info.ModTime().UnixNano()); ok {
+			w.Header().Set("ETag", `"`+sum+`"`)
+		} else if r.Header.Get("If-Range") != "" {
+			sum, computed, err := mb.getOrHashFile(rel, full, info.Size(), info.ModTime().UnixNano(), 0)
+			if err != nil {
+				http.Error(w, "hash failed: "+err.Error(), http.StatusInternalServerError)
+				return
 			}
+			if computed {
+				if err := mb.saveCache(); err != nil {
+					log.Printf("cache: failed to save %s: %v", mb.cachePath, err)
+				}
+			}
+			w.Header().Set("ETag", `"`+sum+`"`)
 		}
-		w.Header().Set("ETag", `"`+sum+`"`)
 		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
 	})
 

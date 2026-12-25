@@ -702,3 +702,83 @@ func TestManifestConcurrentHashOnce(t *testing.T) {
 	}
 }
 
+func TestManifestFastAndBackgroundHash(t *testing.T) {
+	srvDir := t.TempDir()
+	cliDir := t.TempDir()
+	content := bytes.Repeat([]byte("fast-start-"), 1024)
+	filePath := filepath.Join(srvDir, "movie.bin")
+	if err := os.WriteFile(filePath, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mb, err := newManifestBuilder(srvDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entries, _, pending, err := mb.buildFast()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Hash != "" {
+		t.Fatalf("expected 1 unhashed entry from buildFast, got %+v", entries)
+	}
+	if len(pending) != 1 {
+		t.Fatalf("expected 1 pending file, got %d", len(pending))
+	}
+
+	// Client should skip an existing local file with matching size and mtime when hash is empty.
+	localFile := filepath.Join(cliDir, "movie.bin")
+	if err := os.WriteFile(localFile, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(localFile, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	action, _, _, err := decideAction(localFile, entries[0], "overwrite", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action != "skip" {
+		t.Fatalf("expected skip for matching size+mtime with empty hash, got %q", action)
+	}
+
+	// Client should download if mtime differs when hash is empty.
+	diffEntry := entries[0]
+	diffEntry.Mtime += int64(time.Second)
+	action, _, _, err = decideAction(localFile, diffEntry, "overwrite", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action != "download" {
+		t.Fatalf("expected download for mismatched mtime with empty hash, got %q", action)
+	}
+
+	// Version conflict mode should not produce an empty suffix ("movie..bin").
+	action, versionDest, _, err := decideAction(localFile, diffEntry, "version", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if action != "download" || filepath.Base(versionDest) == "movie..bin" {
+		t.Fatalf("unexpected version destination: action=%q dest=%q", action, versionDest)
+	}
+
+	// Background hash should populate cache for subsequent buildFast calls.
+	mb.ensureBackgroundHash(pending)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		entries2, _, pending2, err := mb.buildFast()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending2) == 0 && entries2[0].Hash != "" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for background hashing to populate cache")
+}
