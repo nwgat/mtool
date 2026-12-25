@@ -11,14 +11,14 @@ Portable, zero-dependency Go tool for **append-only** file syncing over HTTPS wi
 ## Build (portable static binary)
 
 ```bash
-CGO_ENABLED=0 go build -o mtool .
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -tags=nethttpomithttp2 -ldflags="-s -w -buildid=" -o mtool .
 ```
 
 Cross-compile examples:
 ```bash
-CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -o mtool-linux-amd64 .
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o mtool-windows-amd64.exe .
-CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -o mtool-darwin-arm64 .
+CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -buildvcs=false -tags=nethttpomithttp2 -ldflags="-s -w -buildid=" -o mtool-linux-amd64 .
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -tags=nethttpomithttp2 -ldflags="-s -w -buildid=" -o mtool-windows-amd64.exe .
+CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -buildvcs=false -tags=nethttpomithttp2 -ldflags="-s -w -buildid=" -o mtool-darwin-arm64 .
 ```
 
 ## Quickstart

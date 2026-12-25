@@ -21,26 +21,24 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
+
+      - name: Cache Go build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: ${{ runner.os }}-go-test-${{ hashFiles('go.mod') }}
+          restore-keys: |
+            ${{ runner.os }}-go-test-
 
       - name: Vet
-        run: go vet ./...
+        run: go vet -tags=nethttpomithttp2 ./...
 
       - name: Test
-        run: go test -race -v ./...
+        run: go test -race -tags=nethttpomithttp2 -v ./...
 
   build:
-    needs: test
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - goos: linux
-            goarch: amd64
-            ext: ""
-          - goos: windows
-            goarch: amd64
-            ext: ".exe"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -49,19 +47,37 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
 
-      - name: Build static binary
+      - name: Cache Go build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: ${{ runner.os }}-go-build-${{ hashFiles('go.mod') }}
+          restore-keys: |
+            ${{ runner.os }}-go-build-
+
+      - name: Build static binaries
         env:
           CGO_ENABLED: "0"
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
         run: |
-          out="dist/mtool-${GOOS}-${GOARCH}${{ matrix.ext }}"
-          go build -trimpath -ldflags="-s -w" -o "$out" .
-          ls -lh "$out"
+          mkdir -p dist
+          GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -tags=nethttpomithttp2 -ldflags="-s -w -buildid=" -o dist/mtool-linux-amd64 . &
+          p1=$!
+          GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -tags=nethttpomithttp2 -ldflags="-s -w -buildid=" -o dist/mtool-windows-amd64.exe . &
+          p2=$!
+          wait "$p1"
+          wait "$p2"
+          ls -lh dist/
 
-      - name: Upload artifact
+      - name: Upload linux-amd64 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mtool-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: dist/
+          name: mtool-linux-amd64
+          path: dist/mtool-linux-amd64
+
+      - name: Upload windows-amd64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mtool-windows-amd64
+          path: dist/mtool-windows-amd64.exe
