@@ -47,7 +47,7 @@ Usage:
   mtool serve  [flags] [dir]        Serve a directory over HTTPS with strict mTLS (default :21022)
   mtool sync   [flags] <host> [dir] Sync server -> local (never deletes local files)
 
-Reads ./config.json automatically if present (override with --config <path>).
+Reads ./.mtool/config.json automatically if present (override with --config <path>).
 Run "mtool <command> -h" for flags.
 `)
 }
@@ -55,7 +55,7 @@ Run "mtool <command> -h" for flags.
 func cmdKeygen(args []string) error {
 	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
 	var opts keygenOptions
-	fs.StringVar(&opts.outDir, "out", "./certs", "output directory for certs and keys")
+	fs.StringVar(&opts.outDir, "out", defaultCertsDir, "output directory for certs and keys")
 	fs.StringVar(&opts.hosts, "hosts", "localhost,127.0.0.1", "comma-separated DNS names and IPs for server cert SANs")
 	fs.IntVar(&opts.days, "days", 3650, "certificate validity in days")
 	fs.StringVar(&opts.clientName, "client-name", "client", "output base name and CN for client cert")
@@ -84,8 +84,8 @@ func cmdServe(args []string) error {
 	opts := serveOptions{
 		dir:           ".",
 		addr:          ":" + defaultPort,
-		caPath:        "./certs/ca.crt",
-		certPath:      "./certs/server.pem",
+		caPath:        defaultCertsDir + "/ca.crt",
+		certPath:      defaultCertsDir + "/server.pem",
 		push:          true,
 		watchInterval: defaultWatchInterval,
 		cachePath:     defaultServeCachePath,
@@ -172,8 +172,8 @@ func cmdSync(args []string) error {
 
 	opts := syncOptions{
 		dir:         ".",
-		caPath:      "./certs/ca.crt",
-		certPath:    "./certs/client.pem",
+		caPath:      defaultCertsDir + "/ca.crt",
+		certPath:    defaultCertsDir + "/client.pem",
 		workers:     8,
 		chunkMB:     8,
 		thresholdMB: 8,

@@ -79,7 +79,9 @@ func saveHashCache(cachePath string, cache map[string]hashCacheEntry) error {
 
 func isInternalFile(relSlash string) bool {
 	base := path.Base(relSlash)
-	return strings.HasSuffix(relSlash, ".incomplete") ||
+	return relSlash == defaultMtoolDir ||
+		strings.HasPrefix(relSlash, defaultMtoolDir+"/") ||
+		strings.HasSuffix(relSlash, ".incomplete") ||
 		strings.HasSuffix(relSlash, ".incomplete.state") ||
 		base == defaultServeCachePath ||
 		base == defaultSyncCachePath ||

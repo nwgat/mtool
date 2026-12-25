@@ -1,6 +1,7 @@
 mtool
 mtool.exe
 dist/
+.mtool/
 certs/
 *.incomplete
 *.incomplete.state
