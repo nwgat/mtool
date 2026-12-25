@@ -782,3 +782,34 @@ func TestManifestFastAndBackgroundHash(t *testing.T) {
 	}
 	t.Fatalf("timed out waiting for background hashing to populate cache")
 }
+
+func TestIsTerminalAndUseInPlaceProgress(t *testing.T) {
+	if isTerminal(nil) {
+		t.Fatalf("expected nil file not to be a terminal")
+	}
+
+	tmp, err := os.CreateTemp(t.TempDir(), "log-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tmp.Close()
+	if isTerminal(tmp) {
+		t.Fatalf("expected regular file not to be a terminal")
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if isTerminal(w) {
+		t.Fatalf("expected pipe not to be a terminal")
+	}
+
+	t.Setenv(daemonEnvKey, "1")
+	if useInPlaceProgress() {
+		t.Fatalf("expected useInPlaceProgress()=false when daemonized")
+	}
+}
+
