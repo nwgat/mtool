@@ -1327,4 +1327,139 @@ func TestSyncDryRunMakesNoChanges(t *testing.T) {
 	}
 }
 
+func TestLoadConfigPushOnly(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	raw := `{
+  "sync": {"url": "10.0.0.9", "dir": "/local/data", "push_only": true}
+}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(cfgPath, true)
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	if cfg.Sync.PushOnly == nil || !*cfg.Sync.PushOnly {
+		t.Fatalf("expected sync.push_only=true, got %+v", cfg.Sync.PushOnly)
+	}
+}
 
+func TestPushOnlySyncCatchesUpAndPushesWithoutPolling(t *testing.T) {
+	base := t.TempDir()
+	certsDir := filepath.Join(base, "certs")
+	srvDir := filepath.Join(base, "server")
+	cliDir := filepath.Join(base, "client")
+
+	for _, d := range []string{srvDir, cliDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := runKeygen(keygenOptions{
+		outDir:     certsDir,
+		hosts:      "localhost,127.0.0.1",
+		days:       30,
+		clientName: "client",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	initialWant := []byte("existing before start")
+	if err := os.WriteFile(filepath.Join(srvDir, "initial.txt"), initialWant, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srvTLS, err := newServerTLSConfig(
+		filepath.Join(certsDir, "ca.crt"),
+		filepath.Join(certsDir, "server.pem"),
+		"",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stopWatch := make(chan struct{})
+	t.Cleanup(func() { close(stopWatch) })
+	baseHandler, err := newServerHandlerWithWatch(srvDir, 100*time.Millisecond, stopWatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var manifestReqs atomic.Int64
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/manifest.json" {
+			manifestReqs.Add(1)
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
+
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = srvTLS
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runSync(ctx, syncOptions{
+			serverURL:   srv.URL,
+			dir:         cliDir,
+			caPath:      filepath.Join(certsDir, "ca.crt"),
+			certPath:    filepath.Join(certsDir, "client.pem"),
+			workers:     4,
+			chunkMB:     1,
+			thresholdMB: 2,
+			onConflict:  "overwrite",
+			// Very short interval must be ignored in push-only mode.
+			interval: 50 * time.Millisecond,
+			push:     false,
+			pushOnly: true,
+		})
+	}()
+
+	waitForFile := func(name string, want []byte) {
+		t.Helper()
+		dest := filepath.Join(cliDir, name)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			got, err := os.ReadFile(dest)
+			if err == nil && bytes.Equal(got, want) {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		cancel()
+		<-errCh
+		t.Fatalf("timed out waiting for %s to sync", name)
+	}
+
+	// 1. Existing file is caught up immediately on start.
+	waitForFile("initial.txt", initialWant)
+
+	// 2. Wait well past multiple 50ms intervals and verify no periodic polling happened.
+	time.Sleep(200 * time.Millisecond)
+	beforePush := manifestReqs.Load()
+	time.Sleep(250 * time.Millisecond)
+	afterIdle := manifestReqs.Load()
+	if afterIdle != beforePush {
+		cancel()
+		<-errCh
+		t.Fatalf("expected no periodic manifest polling in push-only mode: before=%d after=%d", beforePush, afterIdle)
+	}
+
+	// 3. New file added on server is still pushed immediately via SSE.
+	pushedWant := []byte("pushed later in push-only mode")
+	if err := os.WriteFile(filepath.Join(srvDir, "pushed.txt"), pushedWant, 0o644); err != nil {
+		cancel()
+		<-errCh
+		t.Fatal(err)
+	}
+	waitForFile("pushed.txt", pushedWant)
+
+	cancel()
+	if err := <-errCh; err != context.Canceled {
+		t.Fatalf("expected context.Canceled on shutdown, got %v", err)
+	}
+}

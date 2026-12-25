@@ -45,6 +45,7 @@ type syncConfig struct {
 	OnConflict  string `json:"on_conflict"`
 	Interval    string `json:"interval"`
 	Push        *bool  `json:"push"`
+	PushOnly    *bool  `json:"push_only"`
 	Daemon      *bool  `json:"daemon"`
 	Log         string `json:"log"`
 	Cache       string `json:"cache"`

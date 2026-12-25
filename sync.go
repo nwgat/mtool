@@ -141,6 +141,7 @@ type syncOptions struct {
 	onConflict  string // overwrite | skip | version
 	interval    time.Duration
 	push        bool
+	pushOnly    bool
 	dry         bool
 	cachePath   string
 }
@@ -247,6 +248,11 @@ func runSync(ctx context.Context, opts syncOptions) error {
 	if opts.dry {
 		opts.interval = 0
 		opts.push = false
+		opts.pushOnly = false
+	}
+	if opts.pushOnly {
+		opts.push = true
+		opts.interval = 0
 	}
 
 	roots, err := syncRoots(opts)
@@ -271,6 +277,9 @@ func runSync(ctx context.Context, opts syncOptions) error {
 
 	if opts.dry {
 		log.Printf("dry-run: connecting to %s -> %s (no changes will be made)", opts.serverURL, formatServeRoots(roots))
+	} else if opts.pushOnly {
+		log.Printf("connecting to %s -> %s (workers=%d, chunk=%d MiB, push-only=true)",
+			opts.serverURL, formatServeRoots(roots), opts.workers, opts.chunkMB)
 	} else {
 		log.Printf("connecting to %s -> %s (workers=%d, chunk=%d MiB, interval=%s, push=%v)",
 			opts.serverURL, formatServeRoots(roots), opts.workers, opts.chunkMB, opts.interval, opts.push)
@@ -305,7 +314,7 @@ func runSync(ctx context.Context, opts syncOptions) error {
 
 	// Start push event listener before initial sync so changes arriving mid-sync aren't missed.
 	var notifyCh chan struct{}
-	if opts.push && opts.interval > 0 {
+	if opts.push && (opts.interval > 0 || opts.pushOnly) {
 		notifyCh = make(chan struct{}, 1)
 		go listenEvents(ctx, client, opts.serverURL, notifyCh)
 	}
@@ -343,18 +352,24 @@ func runSync(ctx context.Context, opts syncOptions) error {
 	}
 
 	if err := doOnce(true); err != nil {
-		if opts.interval <= 0 {
+		if opts.interval <= 0 && !opts.pushOnly {
 			return err
 		}
 		scheduleRetry(err)
 	}
-	if opts.interval <= 0 {
+	if opts.interval <= 0 && !opts.pushOnly {
 		return nil
 	}
 
-	log.Printf("watching for push notifications (fallback poll every %s)", opts.interval)
-	ticker := time.NewTicker(opts.interval)
-	defer ticker.Stop()
+	var tickCh <-chan time.Time
+	if opts.pushOnly {
+		log.Printf("watching for push notifications (push-only, no periodic poll)")
+	} else {
+		log.Printf("watching for push notifications (fallback poll every %s)", opts.interval)
+		ticker := time.NewTicker(opts.interval)
+		defer ticker.Stop()
+		tickCh = ticker.C
+	}
 	defer func() {
 		if retryTimer != nil {
 			retryTimer.Stop()
@@ -379,7 +394,7 @@ func runSync(ctx context.Context, opts syncOptions) error {
 			} else {
 				clearRetry()
 			}
-		case <-ticker.C:
+		case <-tickCh:
 			log.Printf("scheduled poll starting")
 			if err := doOnce(false); err != nil {
 				scheduleRetry(err)

@@ -160,7 +160,8 @@ Save as `.mtool/config.json`:
     "threshold_mb": 8,
     "on_conflict": "overwrite",
     "interval": "60m",
-    "push": true
+    "push": true,
+    "push_only": false
   }
 }
 ```
@@ -171,6 +172,8 @@ Run it:
 ./mtool sync
 # or in the background:
 ./mtool sync -d --log mtool-sync.log
+# or push-only (catch up on start, no periodic polling):
+./mtool sync --push-only
 # or run once and exit:
 ./mtool sync --interval 0
 # or with an explicit path:
