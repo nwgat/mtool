@@ -570,23 +570,7 @@ func fetchManifest(ctx context.Context, client *http.Client, serverURL, ifNoneMa
 	}
 
 	log.Printf("fetching manifest: %s", u)
-	waitDone := make(chan struct{})
-	start := time.Now()
-	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-waitDone:
-				return
-			case <-ticker.C:
-				log.Printf("still waiting for manifest from %s (%s elapsed; server may be hashing files...)", u, time.Since(start).Round(time.Second))
-			}
-		}
-	}()
-
 	resp, err := client.Do(req)
-	close(waitDone)
 	if err != nil {
 		return nil, "", false, fmt.Errorf("GET %s failed: %w", u, err)
 	}
