@@ -103,7 +103,7 @@ func cmdSync(args []string) error {
 	fs.IntVar(&opts.chunkMB, "chunk-mb", 8, "segment size in MB for large files")
 	fs.IntVar(&opts.thresholdMB, "threshold-mb", 8, "file size threshold in MB to enable segmented download")
 	fs.StringVar(&opts.onConflict, "on-conflict", "overwrite", "action when remote file differs from local: overwrite, skip, or version")
-	fs.StringVar(&intervalStr, "interval", "", "optional poll interval (e.g. 5m, 30s); empty runs once")
+	fs.StringVar(&intervalStr, "interval", "5m", "poll interval (e.g. 5m, 30s); 0 runs once")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -118,7 +118,7 @@ func cmdSync(args []string) error {
 	if opts.serverURL == "" {
 		return fmt.Errorf("server address is required (e.g. mtool sync 10.0.0.5 /data/local)")
 	}
-	if intervalStr != "" {
+	if intervalStr != "" && intervalStr != "0" {
 		d, err := time.ParseDuration(intervalStr)
 		if err != nil {
 			return fmt.Errorf("invalid --interval: %w", err)
