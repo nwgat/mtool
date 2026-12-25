@@ -1,0 +1,322 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func setupTestEnv(t *testing.T) (certsDir, srvDir, cliDir string, srv *httptest.Server) {
+	t.Helper()
+	base := t.TempDir()
+	certsDir = filepath.Join(base, "certs")
+	srvDir = filepath.Join(base, "server")
+	cliDir = filepath.Join(base, "client")
+
+	if err := os.MkdirAll(srvDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cliDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := runKeygen(keygenOptions{
+		outDir:     certsDir,
+		hosts:      "localhost,127.0.0.1",
+		days:       30,
+		clientName: "client",
+	}); err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+
+	srvTLS, err := newServerTLSConfig(
+		filepath.Join(certsDir, "ca.crt"),
+		filepath.Join(certsDir, "server.crt"),
+		filepath.Join(certsDir, "server.key"),
+	)
+	if err != nil {
+		t.Fatalf("server tls: %v", err)
+	}
+	handler, err := newServerHandler(srvDir)
+	if err != nil {
+		t.Fatalf("server handler: %v", err)
+	}
+
+	srv = httptest.NewUnstartedServer(handler)
+	srv.TLS = srvTLS
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return certsDir, srvDir, cliDir, srv
+}
+
+func TestMTLSRejectsMissingOrUntrustedClientCert(t *testing.T) {
+	certsDir, _, _, srv := setupTestEnv(t)
+
+	// Client trusts server CA but sends no client certificate.
+	rootCAs, err := loadCertPool(filepath.Join(certsDir, "ca.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noCertClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    rootCAs,
+			},
+		},
+	}
+	resp, err := noCertClient.Get(srv.URL + "/manifest.json")
+	if err == nil {
+		resp.Body.Close()
+		t.Fatalf("expected mTLS error without client cert, got HTTP %d", resp.StatusCode)
+	}
+
+	// Client presents a certificate signed by a different CA.
+	otherCerts := filepath.Join(t.TempDir(), "other")
+	if err := runKeygen(keygenOptions{
+		outDir:     otherCerts,
+		hosts:      "127.0.0.1",
+		days:       1,
+		clientName: "rogue",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rogueCert, err := tls.LoadX509KeyPair(filepath.Join(otherCerts, "rogue.crt"), filepath.Join(otherCerts, "rogue.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rogueClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				RootCAs:      rootCAs,
+				Certificates: []tls.Certificate{rogueCert},
+			},
+		},
+	}
+	resp, err = rogueClient.Get(srv.URL + "/manifest.json")
+	if err == nil {
+		resp.Body.Close()
+		t.Fatalf("expected mTLS error with untrusted client cert, got HTTP %d", resp.StatusCode)
+	}
+}
+
+func TestSyncSegmentedAndKeepsDeletedLocalFiles(t *testing.T) {
+	certsDir, srvDir, cliDir, srv := setupTestEnv(t)
+
+	// Small file in nested subdir.
+	smallPath := filepath.Join(srvDir, "notes", "hello.txt")
+	if err := os.MkdirAll(filepath.Dir(smallPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	smallData := []byte("hello mtool mTLS world\n")
+	if err := os.WriteFile(smallPath, smallData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Large file (5 MiB) to exercise segmented Range download with 1 MiB chunks.
+	largeData := make([]byte, 5*1024*1024+12345)
+	if _, err := rand.Read(largeData); err != nil {
+		t.Fatal(err)
+	}
+	largePath := filepath.Join(srvDir, "blobs", "big.bin")
+	if err := os.MkdirAll(filepath.Dir(largePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(largePath, largeData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantMtime := time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(largePath, wantMtime, wantMtime); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := syncOptions{
+		serverURL:   srv.URL,
+		dir:         cliDir,
+		caPath:      filepath.Join(certsDir, "ca.crt"),
+		certPath:    filepath.Join(certsDir, "client.crt"),
+		keyPath:     filepath.Join(certsDir, "client.key"),
+		workers:     4,
+		chunkMB:     1,
+		thresholdMB: 2,
+		onConflict:  "overwrite",
+	}
+
+	if err := runSync(context.Background(), opts); err != nil {
+		t.Fatalf("first sync failed: %v", err)
+	}
+
+	gotSmall, err := os.ReadFile(filepath.Join(cliDir, "notes", "hello.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotSmall, smallData) {
+		t.Fatalf("small file content mismatch")
+	}
+
+	gotLarge, err := os.ReadFile(filepath.Join(cliDir, "blobs", "big.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotLarge, largeData) {
+		t.Fatalf("large file content mismatch")
+	}
+	info, err := os.Stat(filepath.Join(cliDir, "blobs", "big.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(wantMtime) {
+		t.Fatalf("mtime not preserved: got %v want %v", info.ModTime(), wantMtime)
+	}
+
+	// Delete both files on the server and sync again: local files MUST remain.
+	if err := os.Remove(smallPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(largePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSync(context.Background(), opts); err != nil {
+		t.Fatalf("second sync failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cliDir, "notes", "hello.txt")); err != nil {
+		t.Fatalf("expected small file to be kept locally: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cliDir, "blobs", "big.bin")); err != nil {
+		t.Fatalf("expected large file to be kept locally: %v", err)
+	}
+}
+
+func TestResolveSafePathRejectsTraversal(t *testing.T) {
+	root := t.TempDir()
+	cases := []string{
+		"",
+		"../etc/passwd",
+		"a/../../b",
+		"/abs/path",
+		`foo\bar`,
+		".",
+		"..",
+	}
+	for _, tc := range cases {
+		if _, err := resolveSafePath(root, tc); err == nil {
+			t.Errorf("expected error for unsafe path %q", tc)
+		}
+	}
+	if got, err := resolveSafePath(root, "sub/file.txt"); err != nil || got != filepath.Join(root, "sub", "file.txt") {
+		t.Errorf("unexpected result for safe path: got=%q err=%v", got, err)
+	}
+}
+
+func TestSegmentedResume(t *testing.T) {
+	certsDir, srvDir, cliDir, srv := setupTestEnv(t)
+
+	chunkSize := int64(1024 * 1024)
+	data := make([]byte, 3*chunkSize)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(srvDir, "resume.bin")
+	if err := os.WriteFile(src, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := hashFileSHA256(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate chunk 0 in .part and mark it done in .part.state.
+	dest := filepath.Join(cliDir, "resume.bin")
+	partPath := dest + ".part"
+	statePath := dest + ".part.state"
+	f, err := os.Create(partPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(data[:chunkSize], 0); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	st := partState{
+		Size:      int64(len(data)),
+		SHA256:    sum,
+		ChunkSize: chunkSize,
+		Done:      []bool{true, false, false},
+	}
+	stBytes, _ := json.Marshal(st)
+	if err := os.WriteFile(statePath, stBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tlsCfg, err := newClientTLSConfig(
+		filepath.Join(certsDir, "ca.crt"),
+		filepath.Join(certsDir, "client.crt"),
+		filepath.Join(certsDir, "client.key"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newSyncHTTPClient(tlsCfg, 4)
+
+	entry := FileEntry{
+		Path:   "resume.bin",
+		Size:   info.Size(),
+		Mtime:  info.ModTime().UnixNano(),
+		SHA256: sum,
+	}
+	resumed, err := downloadSegmented(context.Background(), client, srv.URL, entry, dest, 4, chunkSize)
+	if err != nil {
+		t.Fatalf("resume failed: %v", err)
+	}
+	if !resumed {
+		t.Fatalf("expected resumed=true")
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("resumed file mismatch")
+	}
+	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
+		t.Fatalf("expected .part.state to be cleaned up")
+	}
+}
+
+func TestKeygenClientOnly(t *testing.T) {
+	certsDir := filepath.Join(t.TempDir(), "certs")
+	if err := runKeygen(keygenOptions{outDir: certsDir, hosts: "localhost", days: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runKeygen(keygenOptions{outDir: certsDir, clientOnly: true, clientName: "laptop", days: 10}); err != nil {
+		t.Fatal(err)
+	}
+	caPool, err := loadCertPool(filepath.Join(certsDir, "ca.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _, err := loadCertAndKey(filepath.Join(certsDir, "laptop.crt"), filepath.Join(certsDir, "laptop.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cert.Verify(x509.VerifyOptions{Roots: caPool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		t.Fatalf("laptop cert failed verification against CA: %v", err)
+	}
+}

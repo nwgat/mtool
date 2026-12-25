@@ -1,0 +1,177 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+)
+
+// FileEntry describes a single file exposed in /manifest.json.
+type FileEntry struct {
+	Path   string `json:"path"`   // Forward-slash relative path
+	Size   int64  `json:"size"`   // Bytes
+	Mtime  int64  `json:"mtime"`  // Unix nanoseconds
+	SHA256 string `json:"sha256"` // Lowercase hex SHA-256
+}
+
+type hashCacheEntry struct {
+	size   int64
+	mtime  int64
+	sha256 string
+}
+
+type manifestBuilder struct {
+	root  string
+	mu    sync.Mutex
+	cache map[string]hashCacheEntry
+}
+
+func newManifestBuilder(root string) (*manifestBuilder, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	return &manifestBuilder{
+		root:  abs,
+		cache: make(map[string]hashCacheEntry),
+	}, nil
+}
+
+func (m *manifestBuilder) build() ([]FileEntry, string, error) {
+	var entries []FileEntry
+	seen := make(map[string]struct{})
+
+	err := filepath.WalkDir(m.root, func(fullPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		// Skip symlinks and non-regular files to stay strictly inside root.
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		relOS, err := filepath.Rel(m.root, fullPath)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(relOS)
+		// Skip internal temp files if root happens to be shared.
+		if strings.HasSuffix(relSlash, ".part") || strings.HasSuffix(relSlash, ".part.state") {
+			return nil
+		}
+
+		size := info.Size()
+		mtime := info.ModTime().UnixNano()
+		seen[relSlash] = struct{}{}
+
+		sum, ok := m.getCachedHash(relSlash, size, mtime)
+		if !ok {
+			sum, err = hashFileSHA256(fullPath)
+			if err != nil {
+				return fmt.Errorf("hash %s: %w", relSlash, err)
+			}
+			m.setCachedHash(relSlash, size, mtime, sum)
+		}
+
+		entries = append(entries, FileEntry{
+			Path:   relSlash,
+			Size:   size,
+			Mtime:  mtime,
+			SHA256: sum,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, "", err
+	}
+
+	m.pruneCache(seen)
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Path < entries[j].Path
+	})
+
+	etagHash := sha256.New()
+	for _, e := range entries {
+		fmt.Fprintf(etagHash, "%s\x00%d\x00%d\x00%s\n", e.Path, e.Size, e.Mtime, e.SHA256)
+	}
+	etag := `"` + hex.EncodeToString(etagHash.Sum(nil))[:16] + `"`
+	return entries, etag, nil
+}
+
+func (m *manifestBuilder) getCachedHash(rel string, size, mtime int64) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.cache[rel]
+	if ok && c.size == size && c.mtime == mtime {
+		return c.sha256, true
+	}
+	return "", false
+}
+
+func (m *manifestBuilder) setCachedHash(rel string, size, mtime int64, sum string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cache[rel] = hashCacheEntry{size: size, mtime: mtime, sha256: sum}
+}
+
+func (m *manifestBuilder) pruneCache(seen map[string]struct{}) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k := range m.cache {
+		if _, ok := seen[k]; !ok {
+			delete(m.cache, k)
+		}
+	}
+}
+
+func hashFileSHA256(fullPath string) (string, error) {
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	buf := make([]byte, 1024*1024)
+	if _, err := io.CopyBuffer(h, f, buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// resolveSafePath validates that a forward-slash relative path stays strictly within root.
+func resolveSafePath(root, relSlash string) (string, error) {
+	if relSlash == "" || strings.HasPrefix(relSlash, "/") || strings.Contains(relSlash, "\\") || strings.ContainsRune(relSlash, 0) {
+		return "", fmt.Errorf("invalid relative path: %q", relSlash)
+	}
+	cleaned := path.Clean(relSlash)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("path escapes root: %q", relSlash)
+	}
+	relOS := filepath.FromSlash(cleaned)
+	if !filepath.IsLocal(relOS) {
+		return "", fmt.Errorf("non-local path rejected: %q", relSlash)
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	full := filepath.Join(rootAbs, relOS)
+	if full != rootAbs && !strings.HasPrefix(full, rootAbs+string(os.PathSeparator)) {
+		return "", fmt.Errorf("path escapes root: %q", relSlash)
+	}
+	return full, nil
+}
