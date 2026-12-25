@@ -57,6 +57,7 @@ type syncOptions struct {
 	thresholdMB int
 	onConflict  string // overwrite | skip | version
 	interval    time.Duration
+	push        bool
 }
 
 type syncStats struct {
@@ -139,7 +140,7 @@ func runSync(ctx context.Context, opts syncOptions) error {
 
 	// Start push event listener before initial sync so changes arriving mid-sync aren't missed.
 	var notifyCh chan struct{}
-	if opts.interval > 0 {
+	if opts.push && opts.interval > 0 {
 		notifyCh = make(chan struct{}, 1)
 		go listenEvents(ctx, client, opts.serverURL, notifyCh)
 	}

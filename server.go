@@ -17,11 +17,13 @@ import (
 const defaultWatchInterval = 5 * time.Second
 
 type serveOptions struct {
-	dir      string
-	addr     string
-	caPath   string
-	certPath string
-	keyPath  string
+	dir           string
+	addr          string
+	caPath        string
+	certPath      string
+	keyPath       string
+	push          bool
+	watchInterval time.Duration
 }
 
 type eventHub struct {
@@ -265,7 +267,14 @@ func runServe(opts serveOptions) error {
 	stop := make(chan struct{})
 	defer close(stop)
 
-	handler, err := newServerHandlerWithWatch(opts.dir, defaultWatchInterval, stop)
+	watchInterval := opts.watchInterval
+	if !opts.push {
+		watchInterval = 0
+	} else if watchInterval == 0 {
+		watchInterval = defaultWatchInterval
+	}
+
+	handler, err := newServerHandlerWithWatch(opts.dir, watchInterval, stop)
 	if err != nil {
 		return err
 	}
@@ -281,7 +290,7 @@ func runServe(opts serveOptions) error {
 		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 
-	log.Printf("mtool serve listening on https://%s (mTLS required, SSE push enabled) serving %s", opts.addr, opts.dir)
+	log.Printf("mtool serve listening on https://%s (mTLS required, push=%v) serving %s", opts.addr, opts.push, opts.dir)
 	// Cert and key are already loaded in tlsCfg.Certificates.
 	return srv.ListenAndServeTLS("", "")
 }

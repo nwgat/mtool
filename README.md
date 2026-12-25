@@ -61,3 +61,38 @@ When a file with the same path changes on the server, choose behavior with `--on
 - `version`: keep the local file and save the new one as `name.<hash8>.ext`
 
 Separate cert/key files are still supported if you pass `--key`.
+
+## Config file (`config.json`)
+
+`mtool` automatically loads `./config.json` if present (or pass `--config /path/to/config.json`). CLI flags override values from `config.json`.
+
+```json
+{
+  "serve": {
+    "dir": "/data/export",
+    "addr": ":21022",
+    "ca": "./certs/ca.crt",
+    "cert": "./certs/server.pem",
+    "push": true,
+    "watch_interval": "5s"
+  },
+  "sync": {
+    "url": "10.0.0.5",
+    "dir": "/data/local",
+    "ca": "./certs/ca.crt",
+    "cert": "./certs/client.pem",
+    "workers": 8,
+    "chunk_mb": 8,
+    "threshold_mb": 8,
+    "on_conflict": "overwrite",
+    "interval": "60m",
+    "push": true
+  }
+}
+```
+
+With `config.json` in the working directory, you can simply run:
+```bash
+./mtool serve
+./mtool sync
+```

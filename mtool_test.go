@@ -409,6 +409,7 @@ func TestPushNotificationTriggersSync(t *testing.T) {
 			onConflict:  "overwrite",
 			// Long poll interval so only SSE push can deliver the new file promptly.
 			interval: 10 * time.Minute,
+			push:     true,
 		})
 	}()
 
@@ -434,4 +435,45 @@ func TestPushNotificationTriggersSync(t *testing.T) {
 	cancel()
 	<-errCh
 	t.Fatalf("timed out waiting for SSE push to sync live.txt")
+}
+
+func TestFindConfigFlag(t *testing.T) {
+	if p, exp := findConfigFlag([]string{"10.0.0.5"}); p != defaultConfigPath || exp {
+		t.Fatalf("expected default config, got %q explicit=%v", p, exp)
+	}
+	if p, exp := findConfigFlag([]string{"--config", "/tmp/c.json", "10.0.0.5"}); p != "/tmp/c.json" || !exp {
+		t.Fatalf("expected explicit --config, got %q explicit=%v", p, exp)
+	}
+	if p, exp := findConfigFlag([]string{"--config=/tmp/c2.json"}); p != "/tmp/c2.json" || !exp {
+		t.Fatalf("expected explicit --config=, got %q explicit=%v", p, exp)
+	}
+}
+
+func TestLoadConfig(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "config.json")
+	if cfg, err := loadConfig(missing, false); err != nil || cfg == nil {
+		t.Fatalf("expected missing default config to be skipped, got cfg=%v err=%v", cfg, err)
+	}
+	if _, err := loadConfig(missing, true); err == nil {
+		t.Fatalf("expected missing explicit config to return error")
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	raw := `{
+  "serve": {"dir": "/srv/data", "addr": ":22222", "push": false, "watch_interval": "10s"},
+  "sync": {"url": "10.0.0.9", "dir": "/local/data", "workers": 12, "chunk_mb": 16, "interval": "30m", "push": true}
+}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(cfgPath, true)
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	if cfg.Serve.Dir != "/srv/data" || cfg.Serve.Addr != ":22222" || cfg.Serve.Push == nil || *cfg.Serve.Push {
+		t.Fatalf("unexpected serve config: %+v", cfg.Serve)
+	}
+	if cfg.Sync.URL != "10.0.0.9" || cfg.Sync.Workers != 12 || cfg.Sync.ChunkMB != 16 || cfg.Sync.Push == nil || !*cfg.Sync.Push {
+		t.Fatalf("unexpected sync config: %+v", cfg.Sync)
+	}
 }
