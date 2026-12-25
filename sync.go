@@ -153,9 +153,13 @@ func runSync(ctx context.Context, opts syncOptions) error {
 		opts.serverURL, opts.dir, opts.workers, opts.chunkMB, opts.interval, opts.push)
 
 	var lastETag string
-	doOnce := func() error {
+	doOnce := func(force bool) error {
 		start := time.Now()
-		stats, etag, err := syncOnce(ctx, client, opts, lastETag)
+		prev := lastETag
+		if force {
+			prev = ""
+		}
+		stats, etag, err := syncOnce(ctx, client, opts, prev)
 		if err != nil {
 			return err
 		}
@@ -172,7 +176,7 @@ func runSync(ctx context.Context, opts syncOptions) error {
 		go listenEvents(ctx, client, opts.serverURL, notifyCh)
 	}
 
-	if err := doOnce(); err != nil {
+	if err := doOnce(true); err != nil {
 		return err
 	}
 	if opts.interval <= 0 {
@@ -182,18 +186,35 @@ func runSync(ctx context.Context, opts syncOptions) error {
 	log.Printf("watching for push notifications (fallback poll every %s)", opts.interval)
 	ticker := time.NewTicker(opts.interval)
 	defer ticker.Stop()
+	var retryTimer *time.Timer
+	var retryCh <-chan time.Time
 	for {
 		select {
 		case <-ctx.Done():
+			if retryTimer != nil {
+				retryTimer.Stop()
+			}
 			return ctx.Err()
 		case <-notifyCh:
 			log.Printf("push received: server reported new or updated files")
-			if err := doOnce(); err != nil {
-				log.Printf("sync error: %v", err)
+			if err := doOnce(true); err != nil {
+				log.Printf("sync error: %v (retrying in 5s)", err)
+				if retryTimer == nil {
+					retryTimer = time.NewTimer(5 * time.Second)
+				} else {
+					retryTimer.Reset(5 * time.Second)
+				}
+				retryCh = retryTimer.C
+			}
+		case <-retryCh:
+			retryCh = nil
+			log.Printf("retrying sync after previous error")
+			if err := doOnce(true); err != nil {
+				log.Printf("sync retry error: %v", err)
 			}
 		case <-ticker.C:
 			log.Printf("scheduled poll starting")
-			if err := doOnce(); err != nil {
+			if err := doOnce(false); err != nil {
 				log.Printf("sync error: %v", err)
 			}
 		}
@@ -202,52 +223,61 @@ func runSync(ctx context.Context, opts syncOptions) error {
 
 func listenEvents(ctx context.Context, client *http.Client, serverURL string, notifyCh chan<- struct{}) {
 	eventsURL := strings.TrimRight(serverURL, "/") + "/events"
-	backoff := 2 * time.Second
+	const initialBackoff = 2 * time.Second
 	const maxBackoff = 30 * time.Second
+	backoff := initialBackoff
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		err := readEventStream(ctx, client, eventsURL, notifyCh)
+		connected, err := readEventStream(ctx, client, eventsURL, notifyCh)
 		if ctx.Err() != nil {
 			return
 		}
+		if connected {
+			backoff = initialBackoff
+		}
 		if err != nil {
 			log.Printf("push stream disconnected: %v (retrying in %s)", err, backoff)
+		} else {
+			log.Printf("push stream closed by server (retrying in %s)", backoff)
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(backoff):
 		}
-		backoff *= 2
-		if backoff > maxBackoff {
-			backoff = maxBackoff
+		if !connected {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
 		}
 	}
 }
 
-func readEventStream(ctx context.Context, client *http.Client, eventsURL string, notifyCh chan<- struct{}) error {
+func readEventStream(ctx context.Context, client *http.Client, eventsURL string, notifyCh chan<- struct{}) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, eventsURL, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Cache-Control", "no-cache")
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("events HTTP %d", resp.StatusCode)
+		return false, fmt.Errorf("events HTTP %d", resp.StatusCode)
 	}
 	log.Printf("push stream connected: %s", eventsURL)
 
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
-		line := scanner.Text()
+		line := strings.TrimSpace(scanner.Text())
 		if line == "event: update" {
 			select {
 			case notifyCh <- struct{}{}:
@@ -255,7 +285,7 @@ func readEventStream(ctx context.Context, client *http.Client, eventsURL string,
 			}
 		}
 	}
-	return scanner.Err()
+	return true, scanner.Err()
 }
 
 func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevETag string) (syncStats, string, error) {
