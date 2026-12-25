@@ -42,6 +42,24 @@ func formatSpeed(bytes int64, d time.Duration) string {
 	return formatBytes(int64(float64(bytes)/secs)) + "/s"
 }
 
+func isTerminal(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	if (fi.Mode() & os.ModeCharDevice) == 0 {
+		return false
+	}
+	return os.Getenv("TERM") != "dumb"
+}
+
+func useInPlaceProgress() bool {
+	return !isDaemonChild() && isTerminal(os.Stderr)
+}
+
 const defaultPort = "21022"
 
 // normalizeServerURL accepts a bare IP, hostname, host:port, or full URL,
@@ -736,7 +754,7 @@ func downloadSegmented(
 		progressDone := make(chan struct{})
 		go func() {
 			defer close(progressDone)
-			inPlace := !isDaemonChild()
+			inPlace := useInPlaceProgress()
 			interval := 2 * time.Second
 			if inPlace {
 				interval = 500 * time.Millisecond
