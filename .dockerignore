@@ -12,3 +12,4 @@ mtool-sync-cache.json*
 README.md
 LICENSE
 docker-compose.yml
+*_test.go
