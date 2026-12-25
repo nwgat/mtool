@@ -66,6 +66,8 @@ Separate cert/key files are still supported if you pass `--key`.
 
 `mtool` automatically loads `./.mtool/config.json` if present (or pass `--config /path/to/config.json`). CLI flags override values from `config.json`.
 
+### Single directory
+
 ```json
 {
   "serve": {
@@ -77,7 +79,7 @@ Separate cert/key files are still supported if you pass `--key`.
     "watch_interval": "5s"
   },
   "sync": {
-    "url": "10.0.0.5",
+    "url": "backup.example.com",
     "dir": "/data/local",
     "ca": ".mtool/certs/ca.crt",
     "cert": ".mtool/certs/client.pem",
@@ -91,8 +93,67 @@ Separate cert/key files are still supported if you pass `--key`.
 }
 ```
 
-With `.mtool/config.json` in the working directory, you can simply run:
+### Multiple directories (mapped mounts)
+
+Use `dirs` instead of `dir` to serve multiple source directories under named mount prefixes and sync each prefix directly to its own local path. Do not set both `dir` and `dirs` in the same block.
+
+**Server** (`.mtool/config.json`):
+
+```json
+{
+  "serve": {
+    "dirs": {
+      "media": "/data/source/media",
+      "docs": "/data/source/docs",
+      "configs": "/data/source/configs"
+    },
+    "addr": ":21022",
+    "ca": ".mtool/certs/ca.crt",
+    "cert": ".mtool/certs/server.pem",
+    "push": true,
+    "watch_interval": "5s"
+  }
+}
+```
+
+**Client** (`.mtool/config.json`):
+
+```json
+{
+  "sync": {
+    "url": "backup.example.com",
+    "dirs": {
+      "media": "/data/dest/media",
+      "docs": "/mnt/archive/docs",
+      "configs": "/srv/backups/configs"
+    },
+    "ca": ".mtool/certs/ca.crt",
+    "cert": ".mtool/certs/client.pem",
+    "workers": 8,
+    "chunk_mb": 8,
+    "threshold_mb": 8,
+    "on_conflict": "overwrite",
+    "interval": "60m",
+    "push": true
+  }
+}
+```
+
+Or pass repeatable `--dir name=/path` flags on the CLI:
+
+```bash
+./mtool serve --dir media=/data/source/media --dir docs=/data/source/docs
+./mtool sync  --dir media=/data/dest/media   --dir docs=/mnt/archive/docs backup.example.com
+```
+
+Mount names must match between `serve.dirs` and `sync.dirs`; if a client omits a mount from `sync.dirs`, files under that prefix are skipped.
+
+With `.mtool/config.json` in the working directory, run:
 ```bash
 ./mtool serve
 ./mtool sync
+# or in the background:
+./mtool serve -d --log mtool-serve.log
+./mtool sync -d --log mtool-sync.log
 ```
+
