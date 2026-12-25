@@ -24,6 +24,7 @@ type serveConfig struct {
 	WatchInterval string `json:"watch_interval"`
 	Daemon        *bool  `json:"daemon"`
 	Log           string `json:"log"`
+	Cache         string `json:"cache"`
 }
 
 type syncConfig struct {
@@ -40,6 +41,7 @@ type syncConfig struct {
 	Push        *bool  `json:"push"`
 	Daemon      *bool  `json:"daemon"`
 	Log         string `json:"log"`
+	Cache       string `json:"cache"`
 }
 
 // findConfigFlag scans args for -config / --config before flag.FlagSet.Parse so

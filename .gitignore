@@ -4,3 +4,7 @@ dist/
 certs/
 *.incomplete
 *.incomplete.state
+mtool-cache.json
+mtool-sync-cache.json
+mtool-cache.json.tmp
+mtool-sync-cache.json.tmp

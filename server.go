@@ -24,6 +24,7 @@ type serveOptions struct {
 	keyPath       string
 	push          bool
 	watchInterval time.Duration
+	cachePath     string
 }
 
 type eventHub struct {
@@ -88,7 +89,7 @@ func snapshotDir(root string) (map[string]fileMeta, error) {
 			return err
 		}
 		relSlash := filepath.ToSlash(relOS)
-		if strings.HasSuffix(relSlash, ".incomplete") || strings.HasSuffix(relSlash, ".incomplete.state") {
+		if isInternalFile(relSlash) {
 			return nil
 		}
 		snap[relSlash] = fileMeta{size: info.Size(), mtime: info.ModTime().UnixNano()}
@@ -134,11 +135,15 @@ func watchDir(root string, interval time.Duration, hub *eventHub, stop <-chan st
 }
 
 func newServerHandler(dir string) (http.Handler, error) {
-	return newServerHandlerWithWatch(dir, defaultWatchInterval, nil)
+	return newServerHandlerWithCache(dir, "", defaultWatchInterval, nil)
 }
 
 func newServerHandlerWithWatch(dir string, watchInterval time.Duration, stop <-chan struct{}) (http.Handler, error) {
-	mb, err := newManifestBuilder(dir)
+	return newServerHandlerWithCache(dir, "", watchInterval, stop)
+}
+
+func newServerHandlerWithCache(dir, cachePath string, watchInterval time.Duration, stop <-chan struct{}) (http.Handler, error) {
+	mb, err := newManifestBuilderWithCache(dir, cachePath)
 	if err != nil {
 		return nil, err
 	}
@@ -266,6 +271,9 @@ func newServerHandlerWithWatch(dir string, watchInterval time.Duration, stop <-c
 				return
 			}
 			mb.setCachedHash(rel, info.Size(), info.ModTime().UnixNano(), sum)
+			if err := mb.saveCache(); err != nil {
+				log.Printf("cache: failed to save %s: %v", mb.cachePath, err)
+			}
 		}
 		w.Header().Set("ETag", `"`+sum+`"`)
 		http.ServeContent(w, r, info.Name(), info.ModTime(), f)
@@ -300,7 +308,7 @@ func runServe(opts serveOptions) error {
 		watchInterval = defaultWatchInterval
 	}
 
-	handler, err := newServerHandlerWithWatch(opts.dir, watchInterval, stop)
+	handler, err := newServerHandlerWithCache(opts.dir, opts.cachePath, watchInterval, stop)
 	if err != nil {
 		return err
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"hash"
 	"hash/crc64"
@@ -14,6 +15,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+)
+
+const (
+	defaultServeCachePath = "mtool-cache.json"
+	defaultSyncCachePath  = "mtool-sync-cache.json"
 )
 
 var crc64Table = crc64.MakeTable(crc64.ECMA)
@@ -31,25 +37,76 @@ type FileEntry struct {
 }
 
 type hashCacheEntry struct {
-	size  int64
-	mtime int64
-	hash  string
+	Size  int64  `json:"size"`
+	Mtime int64  `json:"mtime"`
+	Hash  string `json:"hash"`
+}
+
+func loadHashCache(cachePath string) map[string]hashCacheEntry {
+	cache := make(map[string]hashCacheEntry)
+	if cachePath == "" {
+		return cache
+	}
+	data, err := os.ReadFile(cachePath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("cache: failed to read %s: %v (starting fresh)", cachePath, err)
+		}
+		return cache
+	}
+	if err := json.Unmarshal(data, &cache); err != nil {
+		log.Printf("cache: failed to parse %s: %v (starting fresh)", cachePath, err)
+		return make(map[string]hashCacheEntry)
+	}
+	log.Printf("cache: loaded %d checksum(s) from %s", len(cache), cachePath)
+	return cache
+}
+
+func saveHashCache(cachePath string, cache map[string]hashCacheEntry) error {
+	if cachePath == "" {
+		return nil
+	}
+	data, err := json.Marshal(cache)
+	if err != nil {
+		return err
+	}
+	tmp := cachePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, cachePath)
+}
+
+func isInternalFile(relSlash string) bool {
+	base := path.Base(relSlash)
+	return strings.HasSuffix(relSlash, ".incomplete") ||
+		strings.HasSuffix(relSlash, ".incomplete.state") ||
+		base == defaultServeCachePath ||
+		base == defaultSyncCachePath ||
+		base == defaultServeCachePath+".tmp" ||
+		base == defaultSyncCachePath+".tmp"
 }
 
 type manifestBuilder struct {
-	root  string
-	mu    sync.Mutex
-	cache map[string]hashCacheEntry
+	root      string
+	cachePath string
+	mu        sync.Mutex
+	cache     map[string]hashCacheEntry
 }
 
 func newManifestBuilder(root string) (*manifestBuilder, error) {
+	return newManifestBuilderWithCache(root, "")
+}
+
+func newManifestBuilderWithCache(root, cachePath string) (*manifestBuilder, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
 	}
 	return &manifestBuilder{
-		root:  abs,
-		cache: make(map[string]hashCacheEntry),
+		root:      abs,
+		cachePath: cachePath,
+		cache:     loadHashCache(cachePath),
 	}, nil
 }
 
@@ -81,8 +138,7 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 			return err
 		}
 		relSlash := filepath.ToSlash(relOS)
-		// Skip internal temp files if root happens to be shared.
-		if strings.HasSuffix(relSlash, ".incomplete") || strings.HasSuffix(relSlash, ".incomplete.state") {
+		if isInternalFile(relSlash) {
 			return nil
 		}
 
@@ -114,11 +170,15 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	if hashed > 0 {
-		log.Printf("manifest: finished hashing %d file(s) (%d total)", hashed, len(entries))
+	pruned := m.pruneCache(seen)
+	if hashed > 0 || pruned > 0 {
+		if err := m.saveCache(); err != nil {
+			log.Printf("cache: failed to save %s: %v", m.cachePath, err)
+		} else if hashed > 0 {
+			log.Printf("manifest: finished hashing %d file(s) (%d total, cached to %s)", hashed, len(entries), m.cachePath)
+		}
 	}
 
-	m.pruneCache(seen)
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].Path < entries[j].Path
 	})
@@ -135,8 +195,8 @@ func (m *manifestBuilder) getCachedHash(rel string, size, mtime int64) (string, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c, ok := m.cache[rel]
-	if ok && c.size == size && c.mtime == mtime {
-		return c.hash, true
+	if ok && c.Size == size && c.Mtime == mtime {
+		return c.Hash, true
 	}
 	return "", false
 }
@@ -144,17 +204,33 @@ func (m *manifestBuilder) getCachedHash(rel string, size, mtime int64) (string, 
 func (m *manifestBuilder) setCachedHash(rel string, size, mtime int64, sum string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cache[rel] = hashCacheEntry{size: size, mtime: mtime, hash: sum}
+	m.cache[rel] = hashCacheEntry{Size: size, Mtime: mtime, Hash: sum}
 }
 
-func (m *manifestBuilder) pruneCache(seen map[string]struct{}) {
+func (m *manifestBuilder) pruneCache(seen map[string]struct{}) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	pruned := 0
 	for k := range m.cache {
 		if _, ok := seen[k]; !ok {
 			delete(m.cache, k)
+			pruned++
 		}
 	}
+	return pruned
+}
+
+func (m *manifestBuilder) saveCache() error {
+	if m.cachePath == "" {
+		return nil
+	}
+	m.mu.Lock()
+	snapshot := make(map[string]hashCacheEntry, len(m.cache))
+	for k, v := range m.cache {
+		snapshot[k] = v
+	}
+	m.mu.Unlock()
+	return saveHashCache(m.cachePath, snapshot)
 }
 
 func hashFile(fullPath string) (string, error) {
