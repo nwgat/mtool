@@ -228,7 +228,7 @@ func TestSegmentedResume(t *testing.T) {
 	if err := os.WriteFile(src, data, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sum, err := hashFileSHA256(src)
+	sum, err := hashFile(src)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestSegmentedResume(t *testing.T) {
 
 	st := partState{
 		Size:      int64(len(data)),
-		SHA256:    sum,
+		Hash:      sum,
 		ChunkSize: chunkSize,
 		Done:      []bool{true, false, false},
 	}
@@ -275,10 +275,10 @@ func TestSegmentedResume(t *testing.T) {
 	client := newSyncHTTPClient(tlsCfg, 4)
 
 	entry := FileEntry{
-		Path:   "resume.bin",
-		Size:   info.Size(),
-		Mtime:  info.ModTime().UnixNano(),
-		SHA256: sum,
+		Path:  "resume.bin",
+		Size:  info.Size(),
+		Mtime: info.ModTime().UnixNano(),
+		Hash:  sum,
 	}
 	resumed, err := downloadSegmented(context.Background(), client, srv.URL, entry, dest, 4, chunkSize)
 	if err != nil {
