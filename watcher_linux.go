@@ -6,14 +6,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log"
 	"net"
 	"os"
-	"path/filepath"
-	"sync"
 	"syscall"
-	"time"
 	"unsafe"
 )
 
@@ -32,30 +28,24 @@ const (
 	fanMarkOnlyDir    = 0x00000008
 
 	// fanotify event mask bits
-	fanModify        = 0x00000002
-	fanAttrib        = 0x00000004
-	fanCloseWrite    = 0x00000008
-	fanMovedTo       = 0x00000080
-	fanCreate        = 0x00000100
-	fanQOverflow     = 0x00004000
-	fanEventOnChild  = 0x08000000
-	fanOnDir         = 0x40000000
-	fanWatchMask     = fanCreate | fanMovedTo | fanCloseWrite | fanModify | fanAttrib | fanOnDir | fanEventOnChild
+	fanModify       = 0x00000002
+	fanAttrib       = 0x00000004
+	fanCloseWrite   = 0x00000008
+	fanMovedTo      = 0x00000080
+	fanCreate       = 0x00000100
+	fanQOverflow    = 0x00004000
+	fanEventOnChild = 0x08000000
+	fanOnDir        = 0x40000000
+	fanWatchMask    = fanCreate | fanMovedTo | fanCloseWrite | fanModify | fanAttrib | fanOnDir | fanEventOnChild
 
 	// fanotify metadata / info record constants
-	fanotifyMetadataVersion   = 3
-	fanEventMetadataLen       = 24
-	fanEventInfoTypeDFIDName  = 2
-	fanInfoHeaderLen          = 4
-	fanInfoFIDPrefixLen       = 20 // header(4) + fsid(8) + handle_bytes(4) + handle_type(4)
-	atFDCWD                   = -100
-	fanotifyDebounce          = 50 * time.Millisecond
+	fanotifyMetadataVersion  = 3
+	fanEventMetadataLen      = 24
+	fanEventInfoTypeDFIDName = 2
+	fanInfoHeaderLen         = 4
+	fanInfoFIDPrefixLen      = 20 // header(4) + fsid(8) + handle_bytes(4) + handle_type(4)
+	atFDCWD                  = -100
 )
-
-type dirID struct {
-	dev uint64
-	ino uint64
-}
 
 // fanotifyInit creates a notification-only fanotify group that works without
 // root/CAP_SYS_ADMIN on Linux 5.17+ when paired with inode marks:
@@ -64,7 +54,7 @@ type dirID struct {
 //     FAN_MARK_MOUNT, FAN_MARK_FILESYSTEM)
 //
 // On older kernels (<5.17) or restricted environments, it returns EPERM and
-// watchRoots falls back to polling.
+// watchRoots switches to inotify (then polling if inotify is unavailable).
 func fanotifyInit() (int, error) {
 	flags := uintptr(fanClassNotif | fanCloexec | fanNonblock | fanReportDFIDName)
 	eventFFlags := uintptr(syscall.O_RDONLY)
@@ -98,85 +88,6 @@ func fanotifyMarkAdd(fd int, path string, mask uint64) error {
 	return nil
 }
 
-func statDirID(info fs.FileInfo) (dirID, bool) {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return dirID{}, false
-	}
-	return dirID{dev: uint64(st.Dev), ino: st.Ino}, true
-}
-
-func markRoots(fd int, roots []serveRoot, marked map[dirID]struct{}, checkNewFiles bool) (bool, error) {
-	var foundNewFile bool
-	for _, root := range roots {
-		rootAbs := root.path
-		err := filepath.WalkDir(rootAbs, func(fullPath string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				if errors.Is(walkErr, os.ErrNotExist) || errors.Is(walkErr, syscall.ENOTDIR) {
-					return nil
-				}
-				return walkErr
-			}
-			relOS, err := filepath.Rel(rootAbs, fullPath)
-			if err != nil {
-				return nil
-			}
-			relSlash := filepath.ToSlash(relOS)
-			if d.IsDir() {
-				if relSlash == defaultMtoolDir {
-					return filepath.SkipDir
-				}
-				info, err := d.Info()
-				if err != nil {
-					if errors.Is(err, os.ErrNotExist) {
-						return nil
-					}
-					return err
-				}
-				if id, ok := statDirID(info); ok {
-					if _, exists := marked[id]; exists {
-						return nil
-					}
-					if err := fanotifyMarkAdd(fd, fullPath, fanWatchMask); err != nil {
-						// Fail immediately if the root directory itself cannot be marked
-						// so watchRoots can fall back to polling.
-						if fullPath == rootAbs {
-							return err
-						}
-						if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-							return nil
-						}
-						return err
-					}
-					marked[id] = struct{}{}
-				} else {
-					if err := fanotifyMarkAdd(fd, fullPath, fanWatchMask); err != nil {
-						if fullPath == rootAbs {
-							return err
-						}
-						if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-							return nil
-						}
-						return err
-					}
-				}
-				return nil
-			}
-			if checkNewFiles && !foundNewFile && !isInternalFile(relSlash) {
-				info, err := d.Info()
-				if err == nil && info.Mode().IsRegular() {
-					foundNewFile = true
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return foundNewFile, err
-		}
-	}
-	return foundNewFile, nil
-}
-
 // extractDFIDName parses the filename from a FAN_EVENT_INFO_TYPE_DFID_NAME record
 // following a fanotify_event_metadata header.
 func extractDFIDName(info []byte) string {
@@ -192,13 +103,7 @@ func extractDFIDName(info []byte) string {
 			nameStart := offset + fanInfoFIDPrefixLen + handleBytes
 			recEnd := offset + infoLen
 			if nameStart < recEnd {
-				raw := info[nameStart:recEnd]
-				for i, b := range raw {
-					if b == 0 {
-						return string(raw[:i])
-					}
-				}
-				return string(raw)
+				return trimNullTerm(info[nameStart:recEnd])
 			}
 		}
 		offset += infoLen
@@ -261,8 +166,11 @@ func watchRootsFanotify(roots []serveRoot, hub *eventHub, stop <-chan struct{}) 
 	if err != nil {
 		return err
 	}
+	markAdd := func(dirPath string) error {
+		return fanotifyMarkAdd(fd, dirPath, fanWatchMask)
+	}
 	marked := make(map[dirID]struct{})
-	if _, err := markRoots(fd, roots, marked, false); err != nil {
+	if _, err := markDirTree(roots, marked, false, markAdd); err != nil {
 		_ = syscall.Close(fd)
 		return err
 	}
@@ -286,43 +194,8 @@ func watchRootsFanotify(roots []serveRoot, hub *eventHub, stop <-chan struct{}) 
 		}
 	}()
 
-	notifyCh := make(chan struct{}, 1)
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		var timer *time.Timer
-		var timerC <-chan time.Time
-		defer func() {
-			if timer != nil {
-				timer.Stop()
-			}
-		}()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-notifyCh:
-				if timer == nil {
-					timer = time.NewTimer(fanotifyDebounce)
-					timerC = timer.C
-				}
-			case <-timerC:
-				timer = nil
-				timerC = nil
-				n := hub.broadcast(fmt.Sprintf("%d", time.Now().Unix()))
-				log.Printf("watch: detected new or updated file(s), notified %d client(s)", n)
-			}
-		}
-	}()
-	defer wg.Wait()
-
-	trigger := func() {
-		select {
-		case notifyCh <- struct{}{}:
-		default:
-		}
-	}
+	trigger, wait := startWatchDebouncer(hub, stop)
+	defer wait()
 
 	buf := make([]byte, 32*1024)
 	for {
@@ -347,7 +220,7 @@ func watchRootsFanotify(roots []serveRoot, hub *eventHub, stop <-chan struct{}) 
 		}
 		changed, rescanDirs := parseFanotifyEvents(buf[:n])
 		if rescanDirs {
-			foundNew, err := markRoots(fd, roots, marked, !changed)
+			foundNew, err := markDirTree(roots, marked, !changed, markAdd)
 			if err != nil {
 				log.Printf("watch: fanotify rescan error: %v", err)
 			}
