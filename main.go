@@ -285,6 +285,7 @@ func cmdSync(args []string) error {
 	fs.StringVar(&opts.onConflict, "on-conflict", opts.onConflict, "action when remote file differs from local: overwrite, skip, or version")
 	fs.StringVar(&intervalStr, "interval", intervalStr, "poll interval (e.g. 60m, 5m, 30s); 0 runs once")
 	fs.BoolVar(&opts.push, "push", opts.push, "subscribe to server SSE push notifications for immediate sync")
+	fs.BoolVar(&opts.dry, "dry", opts.dry, "dry run: list planned actions without making any changes")
 	fs.StringVar(&opts.cachePath, "cache", opts.cachePath, "path to local checksum cache file (empty disables)")
 	fs.BoolVar(&daemon, "d", daemon, "run in the background (daemonize)")
 	fs.StringVar(&logPath, "log", logPath, "log file path when running with -d")
@@ -332,7 +333,7 @@ func cmdSync(args []string) error {
 		opts.interval = d
 	}
 
-	if daemon && !isDaemonChild() {
+	if daemon && !opts.dry && !isDaemonChild() {
 		pid, err := startDaemon(logPath)
 		if err != nil {
 			return err

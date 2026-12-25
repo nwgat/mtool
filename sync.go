@@ -98,6 +98,7 @@ type syncOptions struct {
 	onConflict  string // overwrite | skip | version
 	interval    time.Duration
 	push        bool
+	dry         bool
 	cachePath   string
 }
 
@@ -200,6 +201,11 @@ func runSync(ctx context.Context, opts syncOptions) error {
 		return fmt.Errorf("invalid --on-conflict %q (use overwrite, skip, or version)", opts.onConflict)
 	}
 
+	if opts.dry {
+		opts.interval = 0
+		opts.push = false
+	}
+
 	roots, err := syncRoots(opts)
 	if err != nil {
 		return err
@@ -212,14 +218,20 @@ func runSync(ctx context.Context, opts syncOptions) error {
 	}
 	client := newSyncHTTPClient(tlsCfg, opts.workers)
 
-	for _, r := range roots {
-		if err := os.MkdirAll(r.path, 0o755); err != nil {
-			return fmt.Errorf("create local dir %s: %w", r.path, err)
+	if !opts.dry {
+		for _, r := range roots {
+			if err := os.MkdirAll(r.path, 0o755); err != nil {
+				return fmt.Errorf("create local dir %s: %w", r.path, err)
+			}
 		}
 	}
 
-	log.Printf("connecting to %s -> %s (workers=%d, chunk=%d MiB, interval=%s, push=%v)",
-		opts.serverURL, formatServeRoots(roots), opts.workers, opts.chunkMB, opts.interval, opts.push)
+	if opts.dry {
+		log.Printf("dry-run: connecting to %s -> %s (no changes will be made)", opts.serverURL, formatServeRoots(roots))
+	} else {
+		log.Printf("connecting to %s -> %s (workers=%d, chunk=%d MiB, interval=%s, push=%v)",
+			opts.serverURL, formatServeRoots(roots), opts.workers, opts.chunkMB, opts.interval, opts.push)
+	}
 
 	localCache, err := newManifestBuilderForRoots(roots, opts.cachePath)
 	if err != nil {
@@ -238,8 +250,13 @@ func runSync(ctx context.Context, opts syncOptions) error {
 			return err
 		}
 		lastETag = etag
-		log.Printf("sync complete in %s: downloaded=%d skipped=%d resumed=%d transferred=%s",
-			time.Since(start).Round(10*time.Millisecond), stats.Downloaded, stats.Skipped, stats.Resumed, formatBytes(stats.Bytes))
+		if opts.dry {
+			log.Printf("dry-run complete in %s: would_download=%d skipped=%d would_resume=%d total=%s (no changes made)",
+				time.Since(start).Round(10*time.Millisecond), stats.Downloaded, stats.Skipped, stats.Resumed, formatBytes(stats.Bytes))
+		} else {
+			log.Printf("sync complete in %s: downloaded=%d skipped=%d resumed=%d transferred=%s",
+				time.Since(start).Round(10*time.Millisecond), stats.Downloaded, stats.Skipped, stats.Resumed, formatBytes(stats.Bytes))
+		}
 		return nil
 	}
 
@@ -418,7 +435,7 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 	threshold := int64(opts.thresholdMB) * 1024 * 1024
 	cacheDirty := false
 	saveIfDirty := func() {
-		if cacheDirty && localCache != nil {
+		if !opts.dry && cacheDirty && localCache != nil {
 			if err := localCache.saveCache(); err != nil {
 				log.Printf("cache: failed to save %s: %v", localCache.cachePath, err)
 			}
@@ -440,6 +457,9 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 			return stats, prevETag, fmt.Errorf("unsafe manifest path %q: %w", entry.Path, err)
 		}
 		if !matched {
+			if opts.dry {
+				log.Printf("dry-run: ignore: %s (unmapped mount)", entry.Path)
+			}
 			continue
 		}
 
@@ -451,8 +471,36 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 			cacheDirty = true
 		}
 		if action == "skip" {
-			log.Printf("skip: %s (%s, up to date)", path.Base(entry.Path), formatBytes(entry.Size))
+			if opts.dry {
+				log.Printf("dry-run: skip: %s -> %s (%s, up to date)", entry.Path, finalDest, formatBytes(entry.Size))
+			} else {
+				log.Printf("skip: %s (%s, up to date)", path.Base(entry.Path), formatBytes(entry.Size))
+			}
 			stats.Skipped++
+			continue
+		}
+
+		if opts.dry {
+			mode := "direct"
+			resumed := false
+			if entry.Size >= threshold {
+				mode = "segmented"
+				if _, err := os.Stat(finalDest + ".incomplete.state"); err == nil {
+					resumed = true
+				}
+			}
+			verb := "download"
+			if resumed {
+				verb = "resume"
+				stats.Resumed++
+			}
+			detail := mode
+			if finalDest != dest {
+				detail += ", versioned"
+			}
+			log.Printf("dry-run: %s: %s -> %s (%s, %s)", verb, entry.Path, finalDest, formatBytes(entry.Size), detail)
+			stats.Downloaded++
+			stats.Bytes += entry.Size
 			continue
 		}
 
