@@ -7,10 +7,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -811,6 +813,63 @@ func TestIsTerminalAndUseInPlaceProgress(t *testing.T) {
 	if useInPlaceProgress() {
 		t.Fatalf("expected useInPlaceProgress()=false when daemonized")
 	}
+}
+
+func TestStatusLine(t *testing.T) {
+	origOut := log.Writer()
+	origFlags := log.Flags()
+	defer func() {
+		log.SetOutput(origOut)
+		log.SetFlags(origFlags)
+	}()
+
+	t.Run("in-place replaces download and progress with done", func(t *testing.T) {
+		var buf bytes.Buffer
+		log.SetOutput(&buf)
+		log.SetFlags(0)
+
+		s := &statusLine{w: &buf, inPlace: true}
+		startMsg := "download: episode.mkv (3.4 GiB, 8 workers)"
+		progMsg := "progress: episode.mkv  1.0 GiB / 3.4 GiB (29.4%)  50.0 MiB/s"
+		shortMsg := "progress: episode.mkv  2.0 GiB"
+		doneMsg := "done: episode.mkv (3.4 GiB) in 1m5.94s (52.6 MiB/s)"
+
+		s.update(startMsg)
+		s.update(progMsg)
+		s.update(shortMsg)
+		s.done(doneMsg)
+		// Calling clear after done must be a no-op.
+		afterDone := buf.String()
+		s.clear()
+		if buf.String() != afterDone {
+			t.Fatalf("expected clear() after done() to be a no-op, got %q", buf.String())
+		}
+
+		wantPad := strings.Repeat(" ", len(progMsg)-len(shortMsg))
+		wantClear := "\r" + strings.Repeat(" ", len(progMsg)) + "\r"
+		want := "\r" + startMsg + "\r" + progMsg + "\r" + shortMsg + wantPad + wantClear + doneMsg + "\n"
+		if buf.String() != want {
+			t.Fatalf("unexpected in-place output:\n got: %q\nwant: %q", buf.String(), want)
+		}
+	})
+
+	t.Run("non-in-place emits separate log lines", func(t *testing.T) {
+		var buf bytes.Buffer
+		log.SetOutput(&buf)
+		log.SetFlags(0)
+
+		s := &statusLine{w: &buf, inPlace: false}
+		s.update("download: episode.mkv (3.4 GiB, 8 workers)")
+		s.update("progress: episode.mkv  1.0 GiB / 3.4 GiB (29.4%)  50.0 MiB/s")
+		s.done("done: episode.mkv (3.4 GiB) in 1m5.94s (52.6 MiB/s)")
+
+		want := "download: episode.mkv (3.4 GiB, 8 workers)\n" +
+			"progress: episode.mkv  1.0 GiB / 3.4 GiB (29.4%)  50.0 MiB/s\n" +
+			"done: episode.mkv (3.4 GiB) in 1m5.94s (52.6 MiB/s)\n"
+		if buf.String() != want {
+			t.Fatalf("unexpected log fallback output:\n got: %q\nwant: %q", buf.String(), want)
+		}
+	})
 }
 
 func TestMtoolDirDefaultsAndInternalFilter(t *testing.T) {

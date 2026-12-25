@@ -60,6 +60,49 @@ func useInPlaceProgress() bool {
 	return !isDaemonChild() && isTerminal(os.Stderr)
 }
 
+// statusLine tracks a single overwriteable terminal line on w when inPlace is
+// true. When inPlace is false, messages are written as regular log lines.
+type statusLine struct {
+	w       io.Writer
+	inPlace bool
+	lastLen int
+	mu      sync.Mutex
+}
+
+func (s *statusLine) update(msg string) {
+	if !s.inPlace {
+		log.Print(msg)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pad := ""
+	if len(msg) < s.lastLen {
+		pad = strings.Repeat(" ", s.lastLen-len(msg))
+	}
+	fmt.Fprintf(s.w, "\r%s%s", msg, pad)
+	if len(msg) > s.lastLen {
+		s.lastLen = len(msg)
+	}
+}
+
+func (s *statusLine) clear() {
+	if !s.inPlace {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lastLen > 0 {
+		fmt.Fprintf(s.w, "\r%s\r", strings.Repeat(" ", s.lastLen))
+		s.lastLen = 0
+	}
+}
+
+func (s *statusLine) done(msg string) {
+	s.clear()
+	log.Print(msg)
+}
+
 const defaultPort = "21022"
 
 // normalizeServerURL accepts a bare IP, hostname, host:port, or full URL,
@@ -854,12 +897,16 @@ func downloadSegmented(
 
 	startTime := time.Now()
 	name := path.Base(entry.Path)
+	inPlace := useInPlaceProgress()
+	status := &statusLine{w: os.Stderr, inPlace: inPlace}
+	defer status.clear()
+
 	if resumed {
-		log.Printf("resume: %s (%s, %s done, %d workers)",
-			name, formatBytes(entry.Size), formatBytes(downloadedBytes.Load()), workers)
+		status.update(fmt.Sprintf("resume: %s (%s, %s done, %d workers)",
+			name, formatBytes(entry.Size), formatBytes(downloadedBytes.Load()), workers))
 	} else {
-		log.Printf("download: %s (%s, %d workers)",
-			name, formatBytes(entry.Size), workers)
+		status.update(fmt.Sprintf("download: %s (%s, %d workers)",
+			name, formatBytes(entry.Size), workers))
 	}
 
 	if len(jobs) > 0 {
@@ -870,21 +917,15 @@ func downloadSegmented(
 		progressDone := make(chan struct{})
 		go func() {
 			defer close(progressDone)
-			inPlace := useInPlaceProgress()
 			interval := 2 * time.Second
 			if inPlace {
 				interval = 500 * time.Millisecond
 			}
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
-			lastLen := 0
-			name := path.Base(entry.Path)
 			for {
 				select {
 				case <-dlCtx.Done():
-					if inPlace && lastLen > 0 {
-						fmt.Fprintf(os.Stderr, "\r%s\r", strings.Repeat(" ", lastLen))
-					}
 					return
 				case <-ticker.C:
 					cur := downloadedBytes.Load()
@@ -895,18 +936,7 @@ func downloadSegmented(
 					line := fmt.Sprintf("progress: %s  %s / %s (%.1f%%)  %s",
 						name, formatBytes(cur), formatBytes(entry.Size), pct,
 						formatSpeed(cur-startBytes, time.Since(startTime)))
-					if inPlace {
-						pad := ""
-						if len(line) < lastLen {
-							pad = strings.Repeat(" ", lastLen-len(line))
-						}
-						fmt.Fprintf(os.Stderr, "\r%s%s", line, pad)
-						if len(line) > lastLen {
-							lastLen = len(line)
-						}
-					} else {
-						log.Print(line)
-					}
+					status.update(line)
 				}
 			}
 		}()
@@ -979,7 +1009,7 @@ func downloadSegmented(
 	}
 	_ = os.Remove(statePath)
 	elapsed := time.Since(startTime)
-	log.Printf("done: %s (%s) in %s (%s)", name, formatBytes(entry.Size), elapsed.Round(10*time.Millisecond), formatSpeed(entry.Size, elapsed))
+	status.done(fmt.Sprintf("done: %s (%s) in %s (%s)", name, formatBytes(entry.Size), elapsed.Round(10*time.Millisecond), formatSpeed(entry.Size, elapsed)))
 	return resumed, nil
 }
 
