@@ -43,9 +43,9 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `mtool - portable mTLS append-only segmented file sync
 
 Usage:
-  mtool keygen [flags]   Generate Ed25519 X.509 CA and combined server/client PEMs
-  mtool serve  [flags]   Serve a directory over HTTPS with strict mTLS (default :21022)
-  mtool sync   [flags]   Sync server -> local (never deletes local files)
+  mtool keygen [flags]              Generate Ed25519 X.509 CA and combined server/client PEMs
+  mtool serve  [flags] [dir]        Serve a directory over HTTPS with strict mTLS (default :21022)
+  mtool sync   [flags] <host> [dir] Sync server -> local (never deletes local files)
 
 Run "mtool <command> -h" for flags.
 `)
@@ -84,6 +84,9 @@ func cmdServe(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 && opts.dir == "." {
+		opts.dir = fs.Arg(0)
+	}
 	return runServe(opts)
 }
 
@@ -104,8 +107,16 @@ func cmdSync(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	pos := fs.Args()
+	if opts.serverURL == "" && len(pos) > 0 {
+		opts.serverURL = pos[0]
+		pos = pos[1:]
+	}
+	if opts.dir == "." && len(pos) > 0 {
+		opts.dir = pos[0]
+	}
 	if opts.serverURL == "" {
-		return fmt.Errorf("--url is required")
+		return fmt.Errorf("server address is required (e.g. mtool sync 10.0.0.5 /data/local)")
 	}
 	if intervalStr != "" {
 		d, err := time.ParseDuration(intervalStr)

@@ -39,18 +39,18 @@ To issue an extra client certificate later:
 ### 2. Start the server
 Listens on `:21022` and reads `./certs/ca.crt` + `./certs/server.pem` by default:
 ```bash
-./mtool serve --dir /data/export
+./mtool serve /data/export
 ```
 
 ### 3. Sync from server to local
-Pass just the IP or hostname (defaults to `https://`, port `21022`, `--workers 8`, `--chunk-mb 8`, `./certs/ca.crt`, `./certs/client.pem`):
+Pass just the IP (and optional local dir, defaulting to `.`). Assumes `https://`, port `21022`, `--workers 8`, `--chunk-mb 8`, `./certs/ca.crt`, and `./certs/client.pem`:
 ```bash
-./mtool sync --url 10.0.0.5 --dir /data/local
+./mtool sync 10.0.0.5 /data/local
 ```
 
-Continuous polling every 5 minutes:
+Continuous polling every 5 minutes (flags go before positional args):
 ```bash
-./mtool sync --url 10.0.0.5 --dir /data/local --interval 5m
+./mtool sync --interval 5m 10.0.0.5 /data/local
 ```
 
 When a file with the same path changes on the server, choose behavior with `--on-conflict`:
