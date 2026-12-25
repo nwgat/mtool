@@ -1001,3 +1001,136 @@ func TestMultiDirServeAndSync(t *testing.T) {
 		t.Fatalf("beta file mismatch: err=%v got=%q", err, gotB)
 	}
 }
+
+func TestLoadConfigSyncDirs(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	raw := `{
+  "sync": {
+    "url": "31.ein.itsby.design",
+    "dirs": {
+      "anime": "/freki-data/anime",
+      "tv": "/data/tv"
+    }
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(cfgPath, true)
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	if len(cfg.Sync.Dirs) != 2 || cfg.Sync.Dirs["anime"] != "/freki-data/anime" || cfg.Sync.Dirs["tv"] != "/data/tv" {
+		t.Fatalf("unexpected sync.dirs: %+v", cfg.Sync.Dirs)
+	}
+
+	// Specifying both dir and dirs in sync config must be rejected.
+	bothPath := filepath.Join(t.TempDir(), "both.json")
+	bothRaw := `{"sync": {"url": "127.0.0.1", "dir": "/tmp/a", "dirs": {"tv": "/tmp/tv"}}}`
+	if err := os.WriteFile(bothPath, []byte(bothRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdSync([]string{"--config", bothPath}); err == nil {
+		t.Fatalf("expected error when both sync.dir and sync.dirs are set")
+	}
+}
+
+func TestMultiDirSyncMappedDestinations(t *testing.T) {
+	base := t.TempDir()
+	certsDir := filepath.Join(base, "certs")
+	srvA := filepath.Join(base, "srvA")
+	srvB := filepath.Join(base, "srvB")
+	srvC := filepath.Join(base, "srvC")
+	dstA := filepath.Join(base, "dstA")
+	dstB := filepath.Join(base, "dstB")
+	for _, d := range []string{certsDir, filepath.Join(srvA, "sub"), srvB, srvC, dstA, dstB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dataA := []byte("mapped alpha payload")
+	dataB := []byte("mapped beta payload")
+	if err := os.WriteFile(filepath.Join(srvA, "sub", "a.txt"), dataA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srvB, "b.txt"), dataB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srvC, "c.txt"), []byte("unmapped gamma"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runKeygen(keygenOptions{outDir: certsDir, hosts: "127.0.0.1,localhost", days: 1, clientName: "client"}); err != nil {
+		t.Fatalf("runKeygen failed: %v", err)
+	}
+	srvTLS, err := newServerTLSConfig(filepath.Join(certsDir, "ca.crt"), filepath.Join(certsDir, "server.pem"), "")
+	if err != nil {
+		t.Fatalf("newServerTLSConfig failed: %v", err)
+	}
+	srvRoots := []serveRoot{
+		{name: "alpha", path: srvA},
+		{name: "beta", path: srvB},
+		{name: "gamma", path: srvC},
+	}
+	handler, err := newServerHandlerForRoots(srvRoots, "", 0, nil)
+	if err != nil {
+		t.Fatalf("newServerHandlerForRoots failed: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = srvTLS
+	srv.StartTLS()
+	defer srv.Close()
+
+	cliRoots := []serveRoot{
+		{name: "alpha", path: dstA},
+		{name: "beta", path: dstB},
+	}
+	// Traversal must be rejected; unmapped mount must be ignored cleanly.
+	if _, _, err := resolveSyncDest(cliRoots, "alpha/../../etc/passwd"); err == nil {
+		t.Fatalf("expected traversal path to be rejected")
+	}
+	if _, matched, err := resolveSyncDest(cliRoots, "gamma/c.txt"); err != nil || matched {
+		t.Fatalf("expected unmapped mount to return matched=false, err=nil; got matched=%v err=%v", matched, err)
+	}
+	if _, matched, err := resolveSyncDest(cliRoots, "top-level.txt"); err != nil || matched {
+		t.Fatalf("expected top-level file to return matched=false, err=nil; got matched=%v err=%v", matched, err)
+	}
+
+	cliTLS, err := newClientTLSConfig(filepath.Join(certsDir, "ca.crt"), filepath.Join(certsDir, "client.pem"), "")
+	if err != nil {
+		t.Fatalf("newClientTLSConfig failed: %v", err)
+	}
+	client := newSyncHTTPClient(cliTLS, 4)
+
+	opts := syncOptions{
+		serverURL:   srv.URL,
+		dirs:        cliRoots,
+		workers:     4,
+		chunkMB:     1,
+		thresholdMB: 1,
+		onConflict:  "overwrite",
+	}
+	stats, _, err := syncOnce(context.Background(), client, opts, "", nil)
+	if err != nil {
+		t.Fatalf("syncOnce failed: %v", err)
+	}
+	if stats.Downloaded != 2 {
+		t.Fatalf("expected 2 downloaded files (gamma skipped), got %+v", stats)
+	}
+	gotA, err := os.ReadFile(filepath.Join(dstA, "sub", "a.txt"))
+	if err != nil || !bytes.Equal(gotA, dataA) {
+		t.Fatalf("alpha file mismatch: err=%v got=%q", err, gotA)
+	}
+	gotB, err := os.ReadFile(filepath.Join(dstB, "b.txt"))
+	if err != nil || !bytes.Equal(gotB, dataB) {
+		t.Fatalf("beta file mismatch: err=%v got=%q", err, gotB)
+	}
+	// Ensure mount prefixes were stripped and gamma was not written.
+	if _, err := os.Stat(filepath.Join(dstA, "alpha")); !os.IsNotExist(err) {
+		t.Fatalf("expected no nested alpha dir under dstA, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstA, "gamma")); !os.IsNotExist(err) {
+		t.Fatalf("expected gamma not written under dstA, err=%v", err)
+	}
+}
+

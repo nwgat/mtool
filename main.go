@@ -222,6 +222,9 @@ func cmdSync(args []string) error {
 		cachePath:   defaultSyncCachePath,
 	}
 	intervalStr := "60m"
+	if cfg.Sync.Dir != "" && len(cfg.Sync.Dirs) > 0 {
+		return fmt.Errorf("config sync: specify either \"dir\" or \"dirs\", not both")
+	}
 	if cfg.Sync.URL != "" {
 		opts.serverURL = cfg.Sync.URL
 	}
@@ -261,6 +264,7 @@ func cmdSync(args []string) error {
 
 	fs := flag.NewFlagSet("sync", flag.ExitOnError)
 	var configFlag string
+	var dirFlags stringSliceFlag
 	var daemon bool
 	logPath := "mtool-sync.log"
 	if cfg.Sync.Daemon != nil {
@@ -271,7 +275,7 @@ func cmdSync(args []string) error {
 	}
 	fs.StringVar(&configFlag, "config", cfgPath, "path to config.json")
 	fs.StringVar(&opts.serverURL, "url", opts.serverURL, "server IP, hostname, or URL (assumes https:// and port 21022)")
-	fs.StringVar(&opts.dir, "dir", opts.dir, "local destination directory")
+	fs.Var(&dirFlags, "dir", "local destination directory (repeatable; use name=/path to map a server mount)")
 	fs.StringVar(&opts.caPath, "ca", opts.caPath, "CA cert used to verify server")
 	fs.StringVar(&opts.certPath, "cert", opts.certPath, "client TLS cert (combined cert+key PEM, or cert file if --key is set)")
 	fs.StringVar(&opts.keyPath, "key", opts.keyPath, "optional separate client TLS private key")
@@ -292,8 +296,28 @@ func cmdSync(args []string) error {
 		opts.serverURL = pos[0]
 		pos = pos[1:]
 	}
-	if len(pos) > 0 && opts.dir == "." {
-		opts.dir = pos[0]
+	switch {
+	case dirFlags.set:
+		roots, err := parseServeDirSpecs(dirFlags.values)
+		if err != nil {
+			return err
+		}
+		opts.dirs = roots
+	case len(cfg.Sync.Dirs) > 0:
+		roots, err := parseServeDirsMap(cfg.Sync.Dirs)
+		if err != nil {
+			return err
+		}
+		opts.dirs = roots
+	default:
+		if len(pos) > 0 && opts.dir == "." {
+			opts.dir = pos[0]
+		}
+		roots, err := parseServeDirSpecs([]string{opts.dir})
+		if err != nil {
+			return err
+		}
+		opts.dirs = roots
 	}
 	if opts.serverURL == "" {
 		return fmt.Errorf("server address is required (e.g. mtool sync 10.0.0.5 /data/local)")
