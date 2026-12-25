@@ -58,10 +58,7 @@ func runKeygen(opts keygenOptions) error {
 		if err != nil {
 			return err
 		}
-		if err := writeCertPEM(filepath.Join(opts.outDir, "server.crt"), srvCertDER, 0o644); err != nil {
-			return err
-		}
-		if err := writeKeyPEM(filepath.Join(opts.outDir, "server.key"), srvKey, 0o600); err != nil {
+		if err := writeCombinedPEM(filepath.Join(opts.outDir, "server.pem"), srvCertDER, srvKey, 0o600); err != nil {
 			return err
 		}
 	}
@@ -74,10 +71,7 @@ func runKeygen(opts keygenOptions) error {
 	if err != nil {
 		return err
 	}
-	if err := writeCertPEM(filepath.Join(opts.outDir, name+".crt"), cliCertDER, 0o644); err != nil {
-		return err
-	}
-	if err := writeKeyPEM(filepath.Join(opts.outDir, name+".key"), cliKey, 0o600); err != nil {
+	if err := writeCombinedPEM(filepath.Join(opts.outDir, name+".pem"), cliCertDER, cliKey, 0o600); err != nil {
 		return err
 	}
 
@@ -195,6 +189,28 @@ func writeKeyPEM(path string, key ed25519.PrivateKey, perm os.FileMode) error {
 	return os.WriteFile(path, b, perm)
 }
 
+func writeCombinedPEM(path string, certDER []byte, key ed25519.PrivateKey, perm os.FileMode) error {
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return fmt.Errorf("marshal private key: %w", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	combined := append(certPEM, keyPEM...)
+	return os.WriteFile(path, combined, perm)
+}
+
+func loadX509KeyPair(certPath, keyPath string) (tls.Certificate, error) {
+	if keyPath == "" {
+		pemBytes, err := os.ReadFile(certPath)
+		if err != nil {
+			return tls.Certificate{}, err
+		}
+		return tls.X509KeyPair(pemBytes, pemBytes)
+	}
+	return tls.LoadX509KeyPair(certPath, keyPath)
+}
+
 func loadCertAndKey(certPath, keyPath string) (*x509.Certificate, ed25519.PrivateKey, error) {
 	certPEM, err := os.ReadFile(certPath)
 	if err != nil {
@@ -245,7 +261,7 @@ func newServerTLSConfig(caPath, certPath, keyPath string) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	cert, err := loadX509KeyPair(certPath, keyPath)
 	if err != nil {
 		return nil, fmt.Errorf("load server key pair: %w", err)
 	}
@@ -262,7 +278,7 @@ func newClientTLSConfig(caPath, certPath, keyPath string) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	cert, err := loadX509KeyPair(certPath, keyPath)
 	if err != nil {
 		return nil, fmt.Errorf("load client key pair: %w", err)
 	}

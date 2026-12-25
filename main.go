@@ -43,10 +43,11 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `mtool - portable mTLS append-only segmented file sync
 
 Usage:
-  mtool keygen [flags]   Generate Ed25519 X.509 CA, server, and client certs
-  mtool serve  [flags]   Serve a directory over HTTPS with strict mTLS
-  mtool sync   [flags]   Sync server -> local (never deletes local files)
+  mtool keygen [flags]              Generate Ed25519 X.509 CA and combined server/client PEMs
+  mtool serve  [flags] [dir]        Serve a directory over HTTPS with strict mTLS (default :21022)
+  mtool sync   [flags] <host> [dir] Sync server -> local (never deletes local files)
 
+Reads ./config.json automatically if present (override with --config <path>).
 Run "mtool <command> -h" for flags.
 `)
 }
@@ -66,48 +67,163 @@ func cmdKeygen(args []string) error {
 		return err
 	}
 	if opts.clientOnly {
-		fmt.Printf("generated client cert in %s: %s.crt, %s.key\n", opts.outDir, opts.clientName, opts.clientName)
+		fmt.Printf("generated combined client PEM in %s: %s.pem\n", opts.outDir, opts.clientName)
 	} else {
-		fmt.Printf("generated mTLS certs in %s: ca.crt/key, server.crt/key, %s.crt/key\n", opts.outDir, opts.clientName)
+		fmt.Printf("generated mTLS certs in %s: ca.crt, ca.key, server.pem, %s.pem\n", opts.outDir, opts.clientName)
 	}
 	return nil
 }
 
 func cmdServe(args []string) error {
+	cfgPath, cfgExplicit := findConfigFlag(args)
+	cfg, err := loadConfig(cfgPath, cfgExplicit)
+	if err != nil {
+		return err
+	}
+
+	opts := serveOptions{
+		dir:           ".",
+		addr:          ":" + defaultPort,
+		caPath:        "./certs/ca.crt",
+		certPath:      "./certs/server.pem",
+		push:          true,
+		watchInterval: defaultWatchInterval,
+	}
+	watchStr := defaultWatchInterval.String()
+	if cfg.Serve.Dir != "" {
+		opts.dir = cfg.Serve.Dir
+	}
+	if cfg.Serve.Addr != "" {
+		opts.addr = cfg.Serve.Addr
+	}
+	if cfg.Serve.CA != "" {
+		opts.caPath = cfg.Serve.CA
+	}
+	if cfg.Serve.Cert != "" {
+		opts.certPath = cfg.Serve.Cert
+	}
+	if cfg.Serve.Key != "" {
+		opts.keyPath = cfg.Serve.Key
+	}
+	if cfg.Serve.Push != nil {
+		opts.push = *cfg.Serve.Push
+	}
+	if cfg.Serve.WatchInterval != "" {
+		watchStr = cfg.Serve.WatchInterval
+	}
+
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	var opts serveOptions
-	fs.StringVar(&opts.dir, "dir", ".", "directory to serve")
-	fs.StringVar(&opts.addr, "addr", ":8443", "listen address")
-	fs.StringVar(&opts.caPath, "ca", "./certs/ca.crt", "CA cert used to verify clients")
-	fs.StringVar(&opts.certPath, "cert", "./certs/server.crt", "server TLS certificate")
-	fs.StringVar(&opts.keyPath, "key", "./certs/server.key", "server TLS private key")
+	var configFlag string
+	fs.StringVar(&configFlag, "config", cfgPath, "path to config.json")
+	fs.StringVar(&opts.dir, "dir", opts.dir, "directory to serve")
+	fs.StringVar(&opts.addr, "addr", opts.addr, "listen address")
+	fs.StringVar(&opts.caPath, "ca", opts.caPath, "CA cert used to verify clients")
+	fs.StringVar(&opts.certPath, "cert", opts.certPath, "server TLS cert (combined cert+key PEM, or cert file if --key is set)")
+	fs.StringVar(&opts.keyPath, "key", opts.keyPath, "optional separate server TLS private key")
+	fs.BoolVar(&opts.push, "push", opts.push, "enable SSE push notifications for new/changed files")
+	fs.StringVar(&watchStr, "watch-interval", watchStr, "directory watch interval for push notifications")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 && opts.dir == "." {
+		opts.dir = fs.Arg(0)
+	}
+	if opts.push && watchStr != "" && watchStr != "0" {
+		d, err := time.ParseDuration(watchStr)
+		if err != nil {
+			return fmt.Errorf("invalid --watch-interval: %w", err)
+		}
+		opts.watchInterval = d
+	} else if !opts.push || watchStr == "0" {
+		opts.watchInterval = 0
 	}
 	return runServe(opts)
 }
 
 func cmdSync(args []string) error {
+	cfgPath, cfgExplicit := findConfigFlag(args)
+	cfg, err := loadConfig(cfgPath, cfgExplicit)
+	if err != nil {
+		return err
+	}
+
+	opts := syncOptions{
+		dir:         ".",
+		caPath:      "./certs/ca.crt",
+		certPath:    "./certs/client.pem",
+		workers:     8,
+		chunkMB:     8,
+		thresholdMB: 8,
+		onConflict:  "overwrite",
+		interval:    60 * time.Minute,
+		push:        true,
+	}
+	intervalStr := "60m"
+	if cfg.Sync.URL != "" {
+		opts.serverURL = cfg.Sync.URL
+	}
+	if cfg.Sync.Dir != "" {
+		opts.dir = cfg.Sync.Dir
+	}
+	if cfg.Sync.CA != "" {
+		opts.caPath = cfg.Sync.CA
+	}
+	if cfg.Sync.Cert != "" {
+		opts.certPath = cfg.Sync.Cert
+	}
+	if cfg.Sync.Key != "" {
+		opts.keyPath = cfg.Sync.Key
+	}
+	if cfg.Sync.Workers > 0 {
+		opts.workers = cfg.Sync.Workers
+	}
+	if cfg.Sync.ChunkMB > 0 {
+		opts.chunkMB = cfg.Sync.ChunkMB
+	}
+	if cfg.Sync.ThresholdMB > 0 {
+		opts.thresholdMB = cfg.Sync.ThresholdMB
+	}
+	if cfg.Sync.OnConflict != "" {
+		opts.onConflict = cfg.Sync.OnConflict
+	}
+	if cfg.Sync.Interval != "" {
+		intervalStr = cfg.Sync.Interval
+	}
+	if cfg.Sync.Push != nil {
+		opts.push = *cfg.Sync.Push
+	}
+
 	fs := flag.NewFlagSet("sync", flag.ExitOnError)
-	var opts syncOptions
-	var intervalStr string
-	fs.StringVar(&opts.serverURL, "url", "", "server base URL (e.g. https://host:8443)")
-	fs.StringVar(&opts.dir, "dir", ".", "local destination directory")
-	fs.StringVar(&opts.caPath, "ca", "./certs/ca.crt", "CA cert used to verify server")
-	fs.StringVar(&opts.certPath, "cert", "./certs/client.crt", "client TLS certificate")
-	fs.StringVar(&opts.keyPath, "key", "./certs/client.key", "client TLS private key")
-	fs.IntVar(&opts.workers, "workers", 8, "concurrent download workers / TCP connections")
-	fs.IntVar(&opts.chunkMB, "chunk-mb", 8, "segment size in MB for large files")
-	fs.IntVar(&opts.thresholdMB, "threshold-mb", 8, "file size threshold in MB to enable segmented download")
-	fs.StringVar(&opts.onConflict, "on-conflict", "overwrite", "action when remote file differs from local: overwrite, skip, or version")
-	fs.StringVar(&intervalStr, "interval", "", "optional poll interval (e.g. 5m, 30s); empty runs once")
+	var configFlag string
+	fs.StringVar(&configFlag, "config", cfgPath, "path to config.json")
+	fs.StringVar(&opts.serverURL, "url", opts.serverURL, "server IP, hostname, or URL (assumes https:// and port 21022)")
+	fs.StringVar(&opts.dir, "dir", opts.dir, "local destination directory")
+	fs.StringVar(&opts.caPath, "ca", opts.caPath, "CA cert used to verify server")
+	fs.StringVar(&opts.certPath, "cert", opts.certPath, "client TLS cert (combined cert+key PEM, or cert file if --key is set)")
+	fs.StringVar(&opts.keyPath, "key", opts.keyPath, "optional separate client TLS private key")
+	fs.IntVar(&opts.workers, "workers", opts.workers, "concurrent download workers / TCP connections")
+	fs.IntVar(&opts.chunkMB, "chunk-mb", opts.chunkMB, "segment size in MB for large files")
+	fs.IntVar(&opts.thresholdMB, "threshold-mb", opts.thresholdMB, "file size threshold in MB to enable segmented download")
+	fs.StringVar(&opts.onConflict, "on-conflict", opts.onConflict, "action when remote file differs from local: overwrite, skip, or version")
+	fs.StringVar(&intervalStr, "interval", intervalStr, "poll interval (e.g. 60m, 5m, 30s); 0 runs once")
+	fs.BoolVar(&opts.push, "push", opts.push, "subscribe to server SSE push notifications for immediate sync")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if opts.serverURL == "" {
-		return fmt.Errorf("--url is required")
+	pos := fs.Args()
+	if len(pos) > 0 && opts.serverURL == "" {
+		opts.serverURL = pos[0]
+		pos = pos[1:]
 	}
-	if intervalStr != "" {
+	if len(pos) > 0 && opts.dir == "." {
+		opts.dir = pos[0]
+	}
+	if opts.serverURL == "" {
+		return fmt.Errorf("server address is required (e.g. mtool sync 10.0.0.5 /data/local)")
+	}
+	if intervalStr == "0" {
+		opts.interval = 0
+	} else if intervalStr != "" {
 		d, err := time.ParseDuration(intervalStr)
 		if err != nil {
 			return fmt.Errorf("invalid --interval: %w", err)
