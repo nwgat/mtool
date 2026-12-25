@@ -723,11 +723,21 @@ func downloadSegmented(
 		progressDone := make(chan struct{})
 		go func() {
 			defer close(progressDone)
-			ticker := time.NewTicker(2 * time.Second)
+			inPlace := !isDaemonChild()
+			interval := 2 * time.Second
+			if inPlace {
+				interval = 500 * time.Millisecond
+			}
+			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
+			lastLen := 0
+			name := path.Base(entry.Path)
 			for {
 				select {
 				case <-dlCtx.Done():
+					if inPlace && lastLen > 0 {
+						fmt.Fprintf(os.Stderr, "\r%s\r", strings.Repeat(" ", lastLen))
+					}
 					return
 				case <-ticker.C:
 					cur := downloadedBytes.Load()
@@ -735,9 +745,21 @@ func downloadSegmented(
 					if entry.Size > 0 {
 						pct = float64(cur) * 100 / float64(entry.Size)
 					}
-					log.Printf("progress: %s  %s / %s (%.1f%%)  %s  chunks %d/%d",
+					line := fmt.Sprintf("progress: %s  %s / %s (%.1f%%)  %s  chunks %d/%d",
 						name, formatBytes(cur), formatBytes(entry.Size), pct,
 						formatSpeed(cur-startBytes, time.Since(startTime)), doneChunks.Load(), numChunks)
+					if inPlace {
+						pad := ""
+						if len(line) < lastLen {
+							pad = strings.Repeat(" ", lastLen-len(line))
+						}
+						fmt.Fprintf(os.Stderr, "\r%s%s", line, pad)
+						if len(line) > lastLen {
+							lastLen = len(line)
+						}
+					} else {
+						log.Print(line)
+					}
 				}
 			}
 		}()
