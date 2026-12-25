@@ -49,7 +49,7 @@ func (h *eventHub) unsubscribe(ch chan string) {
 	h.mu.Unlock()
 }
 
-func (h *eventHub) broadcast(msg string) {
+func (h *eventHub) broadcast(msg string) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for ch := range h.clients {
@@ -59,6 +59,7 @@ func (h *eventHub) broadcast(msg string) {
 			// Client already has a pending notification; coalesce.
 		}
 	}
+	return len(h.clients)
 }
 
 type fileMeta struct {
@@ -124,7 +125,8 @@ func watchDir(root string, interval time.Duration, hub *eventHub, stop <-chan st
 				continue
 			}
 			if hasNewOrChanged(prev, cur) {
-				hub.broadcast(fmt.Sprintf("%d", time.Now().Unix()))
+				n := hub.broadcast(fmt.Sprintf("%d", time.Now().Unix()))
+				log.Printf("watch: detected new or updated file(s), notified %d client(s)", n)
 			}
 			prev = cur
 		}
@@ -155,9 +157,11 @@ func newServerHandlerWithWatch(dir string, watchInterval time.Duration, stop <-c
 		}
 		w.Header().Set("ETag", etag)
 		if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
+			log.Printf("manifest: %s (unchanged)", r.RemoteAddr)
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
+		log.Printf("manifest: %s (%d files)", r.RemoteAddr, len(entries))
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(entries); err != nil {
 			log.Printf("write manifest error: %v", err)
@@ -176,7 +180,11 @@ func newServerHandlerWithWatch(dir string, watchInterval time.Duration, stop <-c
 		w.Header().Set("Connection", "keep-alive")
 
 		ch := hub.subscribe()
-		defer hub.unsubscribe(ch)
+		defer func() {
+			hub.unsubscribe(ch)
+			log.Printf("push client disconnected: %s", r.RemoteAddr)
+		}()
+		log.Printf("push client connected: %s", r.RemoteAddr)
 
 		// Flush headers immediately so clients know the stream is established.
 		_, _ = fmt.Fprint(w, ": connected\n\n")
