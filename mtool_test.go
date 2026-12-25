@@ -1134,3 +1134,138 @@ func TestMultiDirSyncMappedDestinations(t *testing.T) {
 	}
 }
 
+func TestSyncDryRunMakesNoChanges(t *testing.T) {
+	base := t.TempDir()
+	certsDir := filepath.Join(base, "certs")
+	srvDir := filepath.Join(base, "server")
+	nonExistentDst := filepath.Join(base, "does-not-exist-yet")
+	cachePath := filepath.Join(base, "dry-sync-cache.json")
+	for _, d := range []string{certsDir, srvDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newData := []byte("brand new payload")
+	if err := os.WriteFile(filepath.Join(srvDir, "new.txt"), newData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sameData := []byte("already synced")
+	if err := os.WriteFile(filepath.Join(srvDir, "same.txt"), sameData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bigData := bytes.Repeat([]byte("A"), 2*1024*1024)
+	if err := os.WriteFile(filepath.Join(srvDir, "big.bin"), bigData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runKeygen(keygenOptions{outDir: certsDir, hosts: "127.0.0.1,localhost", days: 1, clientName: "client"}); err != nil {
+		t.Fatalf("runKeygen failed: %v", err)
+	}
+	srvTLS, err := newServerTLSConfig(filepath.Join(certsDir, "ca.crt"), filepath.Join(certsDir, "server.pem"), "")
+	if err != nil {
+		t.Fatalf("newServerTLSConfig failed: %v", err)
+	}
+	handler, err := newServerHandler(srvDir)
+	if err != nil {
+		t.Fatalf("newServerHandler failed: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = srvTLS
+	srv.StartTLS()
+	defer srv.Close()
+
+	// 1. runSync with dry=true must not create the destination dir or cache file, and must exit immediately even with interval/push set.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = runSync(ctx, syncOptions{
+		serverURL:   srv.URL,
+		dir:         nonExistentDst,
+		caPath:      filepath.Join(certsDir, "ca.crt"),
+		certPath:    filepath.Join(certsDir, "client.pem"),
+		workers:     4,
+		chunkMB:     1,
+		thresholdMB: 1,
+		onConflict:  "overwrite",
+		interval:    time.Hour,
+		push:        true,
+		dry:         true,
+		cachePath:   cachePath,
+	})
+	if err != nil {
+		t.Fatalf("runSync dry-run failed: %v", err)
+	}
+	if _, err := os.Stat(nonExistentDst); !os.IsNotExist(err) {
+		t.Fatalf("expected dry-run not to create destination dir, err=%v", err)
+	}
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("expected dry-run not to create cache file, err=%v", err)
+	}
+
+	// 2. syncOnce with dry=true reports skip, download, and resume counts without modifying disk.
+	existingDst := filepath.Join(base, "existing")
+	if err := os.MkdirAll(existingDst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(existingDst, "same.txt"), sameData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(existingDst, "big.bin.incomplete.state"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cliTLS, err := newClientTLSConfig(filepath.Join(certsDir, "ca.crt"), filepath.Join(certsDir, "client.pem"), "")
+	if err != nil {
+		t.Fatalf("newClientTLSConfig failed: %v", err)
+	}
+	client := newSyncHTTPClient(cliTLS, 4)
+
+	// Wait briefly for server background hashing to populate hashes so same.txt matches by hash.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		entries, _, _, ferr := fetchManifest(ctx, client, srv.URL, "")
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		allHashed := len(entries) == 3
+		for _, e := range entries {
+			if e.Hash == "" {
+				allHashed = false
+			}
+		}
+		if allHashed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	localCache, err := newManifestBuilderWithCache(existingDst, cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats, _, err := syncOnce(ctx, client, syncOptions{
+		serverURL:   srv.URL,
+		dir:         existingDst,
+		workers:     4,
+		chunkMB:     1,
+		thresholdMB: 1,
+		onConflict:  "overwrite",
+		dry:         true,
+	}, "", localCache)
+	if err != nil {
+		t.Fatalf("syncOnce dry-run failed: %v", err)
+	}
+	if stats.Skipped != 1 || stats.Downloaded != 2 || stats.Resumed != 1 {
+		t.Fatalf("unexpected dry-run stats: %+v (want skipped=1 downloaded=2 resumed=1)", stats)
+	}
+	if _, err := os.Stat(filepath.Join(existingDst, "new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected new.txt not to be created in dry-run, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(existingDst, "big.bin")); !os.IsNotExist(err) {
+		t.Fatalf("expected big.bin not to be created in dry-run, err=%v", err)
+	}
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("expected cache file not to be written in dry-run, err=%v", err)
+	}
+}
+
+
