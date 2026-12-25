@@ -93,7 +93,7 @@ func cmdServe(args []string) error {
 func cmdSync(args []string) error {
 	fs := flag.NewFlagSet("sync", flag.ExitOnError)
 	var opts syncOptions
-	var intervalStr string
+	opts.interval = 60 * time.Minute
 	fs.StringVar(&opts.serverURL, "url", "", "server IP, hostname, or URL (assumes https:// and port 21022)")
 	fs.StringVar(&opts.dir, "dir", ".", "local destination directory")
 	fs.StringVar(&opts.caPath, "ca", "./certs/ca.crt", "CA cert used to verify server")
@@ -103,7 +103,6 @@ func cmdSync(args []string) error {
 	fs.IntVar(&opts.chunkMB, "chunk-mb", 8, "segment size in MB for large files")
 	fs.IntVar(&opts.thresholdMB, "threshold-mb", 8, "file size threshold in MB to enable segmented download")
 	fs.StringVar(&opts.onConflict, "on-conflict", "overwrite", "action when remote file differs from local: overwrite, skip, or version")
-	fs.StringVar(&intervalStr, "interval", "5m", "poll interval (e.g. 5m, 30s); 0 runs once")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -117,13 +116,6 @@ func cmdSync(args []string) error {
 	}
 	if opts.serverURL == "" {
 		return fmt.Errorf("server address is required (e.g. mtool sync 10.0.0.5 /data/local)")
-	}
-	if intervalStr != "" && intervalStr != "0" {
-		d, err := time.ParseDuration(intervalStr)
-		if err != nil {
-			return fmt.Errorf("invalid --interval: %w", err)
-		}
-		opts.interval = d
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
