@@ -44,7 +44,7 @@ func usage() {
 
 Usage:
   mtool keygen [flags]              Generate Ed25519 X.509 CA and combined server/client PEMs
-  mtool serve  [flags] [dir]        Serve a directory over HTTPS with strict mTLS (default :21022)
+  mtool serve  [flags] [dir]        Serve one or more directories over HTTPS with strict mTLS (default :21022)
   mtool sync   [flags] <host> [dir] Sync server -> local (never deletes local files)
 
 Reads ./config.json automatically if present (override with --config <path>).
@@ -74,6 +74,21 @@ func cmdKeygen(args []string) error {
 	return nil
 }
 
+type stringSliceFlag struct {
+	values []string
+	set    bool
+}
+
+func (f *stringSliceFlag) String() string {
+	return ""
+}
+
+func (f *stringSliceFlag) Set(val string) error {
+	f.set = true
+	f.values = append(f.values, val)
+	return nil
+}
+
 func cmdServe(args []string) error {
 	cfgPath, cfgExplicit := findConfigFlag(args)
 	cfg, err := loadConfig(cfgPath, cfgExplicit)
@@ -91,6 +106,9 @@ func cmdServe(args []string) error {
 		cachePath:     defaultServeCachePath,
 	}
 	watchStr := defaultWatchInterval.String()
+	if cfg.Serve.Dir != "" && len(cfg.Serve.Dirs) > 0 {
+		return fmt.Errorf("config serve: specify either \"dir\" or \"dirs\", not both")
+	}
 	if cfg.Serve.Dir != "" {
 		opts.dir = cfg.Serve.Dir
 	}
@@ -118,6 +136,7 @@ func cmdServe(args []string) error {
 
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	var configFlag string
+	var dirFlags stringSliceFlag
 	var daemon bool
 	logPath := "mtool-serve.log"
 	if cfg.Serve.Daemon != nil {
@@ -127,7 +146,7 @@ func cmdServe(args []string) error {
 		logPath = cfg.Serve.Log
 	}
 	fs.StringVar(&configFlag, "config", cfgPath, "path to config.json")
-	fs.StringVar(&opts.dir, "dir", opts.dir, "directory to serve")
+	fs.Var(&dirFlags, "dir", "directory to serve (repeatable; use name=/path to mount under a prefix)")
 	fs.StringVar(&opts.addr, "addr", opts.addr, "listen address")
 	fs.StringVar(&opts.caPath, "ca", opts.caPath, "CA cert used to verify clients")
 	fs.StringVar(&opts.certPath, "cert", opts.certPath, "server TLS cert (combined cert+key PEM, or cert file if --key is set)")
@@ -140,8 +159,28 @@ func cmdServe(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() > 0 && opts.dir == "." {
-		opts.dir = fs.Arg(0)
+	switch {
+	case dirFlags.set:
+		roots, err := parseServeDirSpecs(dirFlags.values)
+		if err != nil {
+			return err
+		}
+		opts.dirs = roots
+	case len(cfg.Serve.Dirs) > 0:
+		roots, err := parseServeDirsMap(cfg.Serve.Dirs)
+		if err != nil {
+			return err
+		}
+		opts.dirs = roots
+	default:
+		if fs.NArg() > 0 && opts.dir == "." {
+			opts.dir = fs.Arg(0)
+		}
+		roots, err := parseServeDirSpecs([]string{opts.dir})
+		if err != nil {
+			return err
+		}
+		opts.dirs = roots
 	}
 	if opts.push && watchStr != "" && watchStr != "0" {
 		d, err := time.ParseDuration(watchStr)

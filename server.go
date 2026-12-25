@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -19,6 +20,7 @@ const defaultWatchInterval = 5 * time.Second
 
 type serveOptions struct {
 	dir           string
+	dirs          []serveRoot
 	addr          string
 	caPath        string
 	certPath      string
@@ -70,29 +72,12 @@ type fileMeta struct {
 }
 
 func snapshotDir(root string) (map[string]fileMeta, error) {
+	return snapshotRoots([]serveRoot{{path: root}})
+}
+
+func snapshotRoots(roots []serveRoot) (map[string]fileMeta, error) {
 	snap := make(map[string]fileMeta)
-	err := filepath.WalkDir(root, func(fullPath string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		relOS, err := filepath.Rel(root, fullPath)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(relOS)
-		if isInternalFile(relSlash) {
-			return nil
-		}
+	err := walkRoots(roots, func(relSlash, _ string, info fs.FileInfo) error {
 		snap[relSlash] = fileMeta{size: info.Size(), mtime: info.ModTime().UnixNano()}
 		return nil
 	})
@@ -109,7 +94,11 @@ func hasNewOrChanged(prev, cur map[string]fileMeta) bool {
 }
 
 func watchDir(root string, interval time.Duration, hub *eventHub, stop <-chan struct{}) {
-	prev, err := snapshotDir(root)
+	watchRoots([]serveRoot{{path: root}}, interval, hub, stop)
+}
+
+func watchRoots(roots []serveRoot, interval time.Duration, hub *eventHub, stop <-chan struct{}) {
+	prev, err := snapshotRoots(roots)
 	if err != nil {
 		log.Printf("watch initial snapshot error: %v", err)
 		prev = make(map[string]fileMeta)
@@ -121,7 +110,7 @@ func watchDir(root string, interval time.Duration, hub *eventHub, stop <-chan st
 		case <-stop:
 			return
 		case <-ticker.C:
-			cur, err := snapshotDir(root)
+			cur, err := snapshotRoots(roots)
 			if err != nil {
 				log.Printf("watch snapshot error: %v", err)
 				continue
@@ -144,14 +133,22 @@ func newServerHandlerWithWatch(dir string, watchInterval time.Duration, stop <-c
 }
 
 func newServerHandlerWithCache(dir, cachePath string, watchInterval time.Duration, stop <-chan struct{}) (http.Handler, error) {
-	mb, err := newManifestBuilderWithCache(dir, cachePath)
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	return newServerHandlerForRoots([]serveRoot{{path: abs}}, cachePath, watchInterval, stop)
+}
+
+func newServerHandlerForRoots(roots []serveRoot, cachePath string, watchInterval time.Duration, stop <-chan struct{}) (http.Handler, error) {
+	mb, err := newManifestBuilderForRoots(roots, cachePath)
 	if err != nil {
 		return nil, err
 	}
 
 	hub := newEventHub()
 	if watchInterval > 0 {
-		go watchDir(mb.root, watchInterval, hub, stop)
+		go watchRoots(mb.roots, watchInterval, hub, stop)
 	}
 
 	mux := http.NewServeMux()
@@ -207,8 +204,8 @@ func newServerHandlerWithCache(dir, cachePath string, watchInterval time.Duratio
 		_, _ = fmt.Fprint(w, ": connected\n\n")
 		flusher.Flush()
 
-		// Notify newly connected clients if files already exist in the served folder.
-		if snap, err := snapshotDir(mb.root); err == nil && len(snap) > 0 {
+		// Notify newly connected clients if files already exist in the served folder(s).
+		if snap, err := snapshotRoots(mb.roots); err == nil && len(snap) > 0 {
 			log.Printf("push client %s: %d existing file(s) in folder, sending initial update", r.RemoteAddr, len(snap))
 			if _, err := fmt.Fprintf(w, "event: update\ndata: %d\n\n", time.Now().Unix()); err != nil {
 				return
@@ -240,8 +237,13 @@ func newServerHandlerWithCache(dir, cachePath string, watchInterval time.Duratio
 	mux.HandleFunc("GET /files/{path...}", func(w http.ResponseWriter, r *http.Request) {
 		rel := r.PathValue("path")
 		name := path.Base(rel)
-		full, err := resolveSafePath(mb.root, rel)
+		full, err := resolveServePath(mb.roots, rel)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				log.Printf("file not found for %s: %s", r.RemoteAddr, name)
+				http.NotFound(w, r)
+				return
+			}
 			log.Printf("file bad path from %s: %q: %v", r.RemoteAddr, name, err)
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -319,7 +321,16 @@ func runServe(opts serveOptions) error {
 		watchInterval = defaultWatchInterval
 	}
 
-	handler, err := newServerHandlerWithCache(opts.dir, opts.cachePath, watchInterval, stop)
+	roots := opts.dirs
+	if len(roots) == 0 {
+		var err error
+		roots, err = parseServeDirSpecs([]string{opts.dir})
+		if err != nil {
+			return err
+		}
+	}
+
+	handler, err := newServerHandlerForRoots(roots, opts.cachePath, watchInterval, stop)
 	if err != nil {
 		return err
 	}
@@ -335,7 +346,7 @@ func runServe(opts serveOptions) error {
 		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 
-	log.Printf("mtool serve listening on https://%s (mTLS required, push=%v) serving %s", opts.addr, opts.push, opts.dir)
+	log.Printf("mtool serve listening on https://%s (mTLS required, push=%v) serving %s", opts.addr, opts.push, formatServeRoots(roots))
 	// Cert and key are already loaded in tlsCfg.Certificates.
 	return srv.ListenAndServeTLS("", "")
 }
