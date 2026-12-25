@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,6 +19,31 @@ import (
 	"sync"
 	"time"
 )
+
+const defaultPort = "21022"
+
+// normalizeServerURL accepts a bare IP, hostname, host:port, or full URL,
+// defaulting to https:// and port 21022 when omitted.
+func normalizeServerURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", fmt.Errorf("--url is required")
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid --url %q: %w", raw, err)
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("invalid --url %q: missing host", raw)
+	}
+	if u.Port() == "" {
+		u.Host = net.JoinHostPort(u.Hostname(), defaultPort)
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
 
 type syncOptions struct {
 	serverURL   string
@@ -66,6 +92,11 @@ func newSyncHTTPClient(tlsCfg *tls.Config, maxConns int) *http.Client {
 }
 
 func runSync(ctx context.Context, opts syncOptions) error {
+	normalized, err := normalizeServerURL(opts.serverURL)
+	if err != nil {
+		return err
+	}
+	opts.serverURL = normalized
 	if opts.workers <= 0 {
 		opts.workers = 8
 	}

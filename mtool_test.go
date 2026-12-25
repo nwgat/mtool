@@ -39,8 +39,8 @@ func setupTestEnv(t *testing.T) (certsDir, srvDir, cliDir string, srv *httptest.
 
 	srvTLS, err := newServerTLSConfig(
 		filepath.Join(certsDir, "ca.crt"),
-		filepath.Join(certsDir, "server.crt"),
-		filepath.Join(certsDir, "server.key"),
+		filepath.Join(certsDir, "server.pem"),
+		"",
 	)
 	if err != nil {
 		t.Fatalf("server tls: %v", err)
@@ -89,7 +89,7 @@ func TestMTLSRejectsMissingOrUntrustedClientCert(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	rogueCert, err := tls.LoadX509KeyPair(filepath.Join(otherCerts, "rogue.crt"), filepath.Join(otherCerts, "rogue.key"))
+	rogueCert, err := loadX509KeyPair(filepath.Join(otherCerts, "rogue.pem"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,8 +143,7 @@ func TestSyncSegmentedAndKeepsDeletedLocalFiles(t *testing.T) {
 		serverURL:   srv.URL,
 		dir:         cliDir,
 		caPath:      filepath.Join(certsDir, "ca.crt"),
-		certPath:    filepath.Join(certsDir, "client.crt"),
-		keyPath:     filepath.Join(certsDir, "client.key"),
+		certPath:    filepath.Join(certsDir, "client.pem"),
 		workers:     4,
 		chunkMB:     1,
 		thresholdMB: 2,
@@ -267,8 +266,8 @@ func TestSegmentedResume(t *testing.T) {
 
 	tlsCfg, err := newClientTLSConfig(
 		filepath.Join(certsDir, "ca.crt"),
-		filepath.Join(certsDir, "client.crt"),
-		filepath.Join(certsDir, "client.key"),
+		filepath.Join(certsDir, "client.pem"),
+		"",
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -312,11 +311,43 @@ func TestKeygenClientOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cert, _, err := loadCertAndKey(filepath.Join(certsDir, "laptop.crt"), filepath.Join(certsDir, "laptop.key"))
+	pemPath := filepath.Join(certsDir, "laptop.pem")
+	tlsCert, err := loadX509KeyPair(pemPath, "")
+	if err != nil {
+		t.Fatalf("load combined laptop.pem: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(tlsCert.Certificate[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := cert.Verify(x509.VerifyOptions{Roots: caPool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: caPool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 		t.Fatalf("laptop cert failed verification against CA: %v", err)
+	}
+}
+
+func TestNormalizeServerURL(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"10.0.0.5", "https://10.0.0.5:21022"},
+		{"10.0.0.5:9000", "https://10.0.0.5:9000"},
+		{"backup.example.com", "https://backup.example.com:21022"},
+		{"https://backup.example.com", "https://backup.example.com:21022"},
+		{"https://backup.example.com:8443/", "https://backup.example.com:8443"},
+		{"[::1]", "https://[::1]:21022"},
+	}
+	for _, tc := range cases {
+		got, err := normalizeServerURL(tc.in)
+		if err != nil {
+			t.Errorf("normalizeServerURL(%q) unexpected error: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("normalizeServerURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if _, err := normalizeServerURL(""); err == nil {
+		t.Errorf("expected error for empty URL")
 	}
 }

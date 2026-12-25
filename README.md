@@ -5,6 +5,7 @@ Portable, zero-dependency Go tool for **append-only** file syncing over HTTPS wi
 - Files deleted on the server are **kept locally** (no delete pass).
 - Large files are fetched concurrently in HTTP `Range` segments across **multiple TCP connections** (HTTP/1.1 mode to avoid single-connection HTTP/2 bottlenecks), written to `.incomplete` with resume via `.incomplete.state`.
 - Verified with SHA-256 and atomically renamed into place.
+- Assumes `https://` and port `21022` by default, with `workers=8` and `chunk-mb=8`.
 
 ## Build (portable static binary)
 
@@ -26,9 +27,9 @@ CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -o mtool-darwin-arm64 .
 ./mtool keygen --out ./certs --hosts "backup.example.com,10.0.0.5,localhost,127.0.0.1"
 ```
 This creates:
-- `ca.crt` / `ca.key` (keep `ca.key` offline/private)
-- `server.crt` / `server.key` (copy to server)
-- `client.crt` / `client.key` (copy to client)
+- `ca.crt` / `ca.key` (distribute `ca.crt`; keep `ca.key` offline/private)
+- `server.pem` (combined cert + private key — copy to server)
+- `client.pem` (combined cert + private key — copy to client)
 
 To issue an extra client certificate later:
 ```bash
@@ -36,27 +37,25 @@ To issue an extra client certificate later:
 ```
 
 ### 2. Start the server
+Listens on `:21022` and reads `./certs/ca.crt` + `./certs/server.pem` by default:
 ```bash
-./mtool serve --dir /data/export --addr :8443 \
-  --ca ./certs/ca.crt --cert ./certs/server.crt --key ./certs/server.key
+./mtool serve --dir /data/export
 ```
 
 ### 3. Sync from server to local
-One-shot:
+Pass just the IP or hostname (defaults to `https://`, port `21022`, `--workers 8`, `--chunk-mb 8`, `./certs/ca.crt`, `./certs/client.pem`):
 ```bash
-./mtool sync --url https://10.0.0.5:8443 --dir /data/local \
-  --ca ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key \
-  --workers 8 --chunk-mb 8
+./mtool sync --url 10.0.0.5 --dir /data/local
 ```
 
 Continuous polling every 5 minutes:
 ```bash
-./mtool sync --url https://10.0.0.5:8443 --dir /data/local \
-  --ca ./certs/ca.crt --cert ./certs/client.crt --key ./certs/client.key \
-  --interval 5m
+./mtool sync --url 10.0.0.5 --dir /data/local --interval 5m
 ```
 
 When a file with the same path changes on the server, choose behavior with `--on-conflict`:
 - `overwrite` (default): replace atomically with the new version
 - `skip`: keep the existing local file untouched
 - `version`: keep the local file and save the new one as `name.<hash8>.ext`
+
+Separate cert/key files are still supported if you pass `--key`.
