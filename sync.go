@@ -18,8 +18,30 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+func formatBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit && exp < 5; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}
+
+func formatSpeed(bytes int64, d time.Duration) string {
+	secs := d.Seconds()
+	if secs <= 0 {
+		return "0 B/s"
+	}
+	return formatBytes(int64(float64(bytes)/secs)) + "/s"
+}
 
 const defaultPort = "21022"
 
@@ -127,14 +149,19 @@ func runSync(ctx context.Context, opts syncOptions) error {
 		return fmt.Errorf("create local dir: %w", err)
 	}
 
+	log.Printf("connecting to %s -> %s (workers=%d, chunk=%d MiB, interval=%s, push=%v)",
+		opts.serverURL, opts.dir, opts.workers, opts.chunkMB, opts.interval, opts.push)
+
 	var lastETag string
 	doOnce := func() error {
+		start := time.Now()
 		stats, etag, err := syncOnce(ctx, client, opts, lastETag)
 		if err != nil {
 			return err
 		}
 		lastETag = etag
-		log.Printf("sync complete: downloaded=%d skipped=%d resumed=%d bytes=%d", stats.Downloaded, stats.Skipped, stats.Resumed, stats.Bytes)
+		log.Printf("sync complete in %s: downloaded=%d skipped=%d resumed=%d transferred=%s",
+			time.Since(start).Round(10*time.Millisecond), stats.Downloaded, stats.Skipped, stats.Resumed, formatBytes(stats.Bytes))
 		return nil
 	}
 
@@ -152,6 +179,7 @@ func runSync(ctx context.Context, opts syncOptions) error {
 		return nil
 	}
 
+	log.Printf("watching for push notifications (fallback poll every %s)", opts.interval)
 	ticker := time.NewTicker(opts.interval)
 	defer ticker.Stop()
 	for {
@@ -159,10 +187,12 @@ func runSync(ctx context.Context, opts syncOptions) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-notifyCh:
+			log.Printf("push received: server reported new or updated files")
 			if err := doOnce(); err != nil {
 				log.Printf("sync error: %v", err)
 			}
 		case <-ticker.C:
+			log.Printf("scheduled poll starting")
 			if err := doOnce(); err != nil {
 				log.Printf("sync error: %v", err)
 			}
@@ -213,6 +243,7 @@ func readEventStream(ctx context.Context, client *http.Client, eventsURL string,
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("events HTTP %d", resp.StatusCode)
 	}
+	log.Printf("push stream connected: %s", eventsURL)
 
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
@@ -234,8 +265,15 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 		return stats, prevETag, err
 	}
 	if notModified {
+		log.Printf("connected: server manifest unchanged (up to date)")
 		return stats, etag, nil
 	}
+
+	var totalSize int64
+	for _, e := range entries {
+		totalSize += e.Size
+	}
+	log.Printf("connected: %d file(s) on server (%s total)", len(entries), formatBytes(totalSize))
 
 	chunkSize := int64(opts.chunkMB) * 1024 * 1024
 	threshold := int64(opts.thresholdMB) * 1024 * 1024
@@ -253,6 +291,7 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 			return stats, prevETag, fmt.Errorf("check %s: %w", entry.Path, err)
 		}
 		if action == "skip" {
+			log.Printf("skip: %s (%s, up to date)", entry.Path, formatBytes(entry.Size))
 			stats.Skipped++
 			continue
 		}
@@ -426,6 +465,9 @@ func downloadDirect(ctx context.Context, client *http.Client, serverURL string, 
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
+	startTime := time.Now()
+	log.Printf("download: %s (%s)", entry.Path, formatBytes(entry.Size))
+
 	partPath := dest + ".incomplete"
 	f, err := os.Create(partPath)
 	if err != nil {
@@ -465,7 +507,12 @@ func downloadDirect(ctx context.Context, client *http.Client, serverURL string, 
 		_ = os.Remove(partPath)
 		return fmt.Errorf("sha256 mismatch: got %s want %s", got, entry.SHA256)
 	}
-	return finalizePart(partPath, dest, entry.Mtime)
+	if err := finalizePart(partPath, dest, entry.Mtime); err != nil {
+		return err
+	}
+	elapsed := time.Since(startTime)
+	log.Printf("done: %s (%s) in %s (%s)", entry.Path, formatBytes(entry.Size), elapsed.Round(10*time.Millisecond), formatSpeed(entry.Size, elapsed))
+	return nil
 }
 
 func downloadSegmented(
@@ -503,17 +550,59 @@ func downloadSegmented(
 		return resumed, err
 	}
 
+	var doneChunks atomic.Int64
+	var downloadedBytes atomic.Int64
 	jobs := make(chan int, numChunks)
 	for i := range numChunks {
 		if !state.Done[i] {
 			jobs <- i
+		} else {
+			doneChunks.Add(1)
+			start := int64(i) * chunkSize
+			end := start + chunkSize - 1
+			if end >= entry.Size {
+				end = entry.Size - 1
+			}
+			downloadedBytes.Add(end - start + 1)
 		}
 	}
 	close(jobs)
 
+	startTime := time.Now()
+	if resumed {
+		log.Printf("resume: %s (%s, %d/%d chunks already complete, %d workers)",
+			entry.Path, formatBytes(entry.Size), doneChunks.Load(), numChunks, workers)
+	} else {
+		log.Printf("download: %s (%s, segmented: %d chunks x %s, %d workers)",
+			entry.Path, formatBytes(entry.Size), numChunks, formatBytes(chunkSize), workers)
+	}
+
 	if len(jobs) > 0 {
 		dlCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
+
+		var startBytes = downloadedBytes.Load()
+		progressDone := make(chan struct{})
+		go func() {
+			defer close(progressDone)
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-dlCtx.Done():
+					return
+				case <-ticker.C:
+					cur := downloadedBytes.Load()
+					pct := 0.0
+					if entry.Size > 0 {
+						pct = float64(cur) * 100 / float64(entry.Size)
+					}
+					log.Printf("progress: %s  %s / %s (%.1f%%)  %s  chunks %d/%d",
+						entry.Path, formatBytes(cur), formatBytes(entry.Size), pct,
+						formatSpeed(cur-startBytes, time.Since(startTime)), doneChunks.Load(), numChunks)
+				}
+			}
+		}()
 
 		var stateMu sync.Mutex
 		var firstErr error
@@ -536,7 +625,7 @@ func downloadSegmented(
 					if end >= entry.Size {
 						end = entry.Size - 1
 					}
-					if err := fetchChunk(dlCtx, client, targetURL, entry.SHA256, start, end, f, buf); err != nil {
+					if err := fetchChunk(dlCtx, client, targetURL, entry.SHA256, start, end, f, buf, &downloadedBytes); err != nil {
 						stateMu.Lock()
 						if firstErr == nil {
 							firstErr = fmt.Errorf("chunk %d [%d-%d]: %w", idx, start, end, err)
@@ -549,10 +638,13 @@ func downloadSegmented(
 					state.Done[idx] = true
 					_ = savePartState(statePath, state)
 					stateMu.Unlock()
+					doneChunks.Add(1)
 				}
 			}()
 		}
 		wg.Wait()
+		cancel()
+		<-progressDone
 
 		if firstErr != nil {
 			f.Close()
@@ -578,6 +670,8 @@ func downloadSegmented(
 		return resumed, err
 	}
 	_ = os.Remove(statePath)
+	elapsed := time.Since(startTime)
+	log.Printf("done: %s (%s) in %s (%s)", entry.Path, formatBytes(entry.Size), elapsed.Round(10*time.Millisecond), formatSpeed(entry.Size, elapsed))
 	return resumed, nil
 }
 
@@ -589,6 +683,7 @@ func fetchChunk(
 	start, end int64,
 	f *os.File,
 	buf []byte,
+	progress *atomic.Int64,
 ) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -617,6 +712,9 @@ func fetchChunk(
 			wn, writeErr := f.WriteAt(buf[:n], offset)
 			offset += int64(wn)
 			written += int64(wn)
+			if progress != nil && wn > 0 {
+				progress.Add(int64(wn))
+			}
 			if writeErr != nil {
 				return writeErr
 			}
