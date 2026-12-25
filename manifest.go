@@ -1,9 +1,10 @@
 package main
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
+	"hash/crc64"
 	"io"
 	"io/fs"
 	"log"
@@ -15,18 +16,24 @@ import (
 	"sync"
 )
 
+var crc64Table = crc64.MakeTable(crc64.ECMA)
+
+func newFastHasher() hash.Hash {
+	return crc64.New(crc64Table)
+}
+
 // FileEntry describes a single file exposed in /manifest.json.
 type FileEntry struct {
-	Path   string `json:"path"`   // Forward-slash relative path
-	Size   int64  `json:"size"`   // Bytes
-	Mtime  int64  `json:"mtime"`  // Unix nanoseconds
-	SHA256 string `json:"sha256"` // Lowercase hex SHA-256
+	Path  string `json:"path"`  // Forward-slash relative path
+	Size  int64  `json:"size"`  // Bytes
+	Mtime int64  `json:"mtime"` // Unix nanoseconds
+	Hash  string `json:"hash"`  // Lowercase hex CRC64-ECMA checksum
 }
 
 type hashCacheEntry struct {
-	size   int64
-	mtime  int64
-	sha256 string
+	size  int64
+	mtime int64
+	hash  string
 }
 
 type manifestBuilder struct {
@@ -88,7 +95,7 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 		if !ok {
 			hashed++
 			log.Printf("manifest: hashing file #%d: %s (%s)", count, relSlash, formatBytes(size))
-			sum, err = hashFileSHA256(fullPath)
+			sum, err = hashFile(fullPath)
 			if err != nil {
 				log.Printf("manifest: hash error for %s: %v", relSlash, err)
 				return fmt.Errorf("hash %s: %w", relSlash, err)
@@ -97,10 +104,10 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 		}
 
 		entries = append(entries, FileEntry{
-			Path:   relSlash,
-			Size:   size,
-			Mtime:  mtime,
-			SHA256: sum,
+			Path:  relSlash,
+			Size:  size,
+			Mtime: mtime,
+			Hash:  sum,
 		})
 		return nil
 	})
@@ -116,11 +123,11 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 		return entries[i].Path < entries[j].Path
 	})
 
-	etagHash := sha256.New()
+	etagHash := newFastHasher()
 	for _, e := range entries {
-		fmt.Fprintf(etagHash, "%s\x00%d\x00%d\x00%s\n", e.Path, e.Size, e.Mtime, e.SHA256)
+		fmt.Fprintf(etagHash, "%s\x00%d\x00%d\x00%s\n", e.Path, e.Size, e.Mtime, e.Hash)
 	}
-	etag := `"` + hex.EncodeToString(etagHash.Sum(nil))[:16] + `"`
+	etag := `"` + hex.EncodeToString(etagHash.Sum(nil)) + `"`
 	return entries, etag, nil
 }
 
@@ -129,7 +136,7 @@ func (m *manifestBuilder) getCachedHash(rel string, size, mtime int64) (string, 
 	defer m.mu.Unlock()
 	c, ok := m.cache[rel]
 	if ok && c.size == size && c.mtime == mtime {
-		return c.sha256, true
+		return c.hash, true
 	}
 	return "", false
 }
@@ -137,7 +144,7 @@ func (m *manifestBuilder) getCachedHash(rel string, size, mtime int64) (string, 
 func (m *manifestBuilder) setCachedHash(rel string, size, mtime int64, sum string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cache[rel] = hashCacheEntry{size: size, mtime: mtime, sha256: sum}
+	m.cache[rel] = hashCacheEntry{size: size, mtime: mtime, hash: sum}
 }
 
 func (m *manifestBuilder) pruneCache(seen map[string]struct{}) {
@@ -150,13 +157,13 @@ func (m *manifestBuilder) pruneCache(seen map[string]struct{}) {
 	}
 }
 
-func hashFileSHA256(fullPath string) (string, error) {
+func hashFile(fullPath string) (string, error) {
 	f, err := os.Open(fullPath)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	h := sha256.New()
+	h := newFastHasher()
 	buf := make([]byte, 1024*1024)
 	if _, err := io.CopyBuffer(h, f, buf); err != nil {
 		return "", err

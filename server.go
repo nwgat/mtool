@@ -259,7 +259,7 @@ func newServerHandlerWithWatch(dir string, watchInterval time.Duration, stop <-c
 		// Provide a stable ETag based on file hash so segmented downloads can send If-Range.
 		sum, ok := mb.getCachedHash(rel, info.Size(), info.ModTime().UnixNano())
 		if !ok {
-			sum, err = hashFileSHA256(full)
+			sum, err = hashFile(full)
 			if err != nil {
 				log.Printf("file hash error for %s (%s): %v", r.RemoteAddr, rel, err)
 				http.Error(w, "hash failed: "+err.Error(), http.StatusInternalServerError)

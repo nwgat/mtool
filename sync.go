@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -91,7 +90,7 @@ type syncStats struct {
 
 type partState struct {
 	Size      int64  `json:"size"`
-	SHA256    string `json:"sha256"`
+	Hash      string `json:"hash"`
 	ChunkSize int64  `json:"chunk_size"`
 	Done      []bool `json:"done"`
 }
@@ -423,11 +422,11 @@ func decideAction(dest string, entry FileEntry, onConflict string) (string, stri
 		return "", "", err
 	}
 	if info.Size() == entry.Size {
-		sum, err := hashFileSHA256(dest)
+		sum, err := hashFile(dest)
 		if err != nil {
 			return "", "", err
 		}
-		if sum == entry.SHA256 {
+		if sum == entry.Hash {
 			return "skip", dest, nil
 		}
 	}
@@ -436,7 +435,7 @@ func decideAction(dest string, entry FileEntry, onConflict string) (string, stri
 	case "skip":
 		return "skip", dest, nil
 	case "version":
-		short := entry.SHA256
+		short := entry.Hash
 		if len(short) > 8 {
 			short = short[:8]
 		}
@@ -444,7 +443,7 @@ func decideAction(dest string, entry FileEntry, onConflict string) (string, stri
 		base := strings.TrimSuffix(dest, ext)
 		versioned := base + "." + short + ext
 		if vInfo, err := os.Stat(versioned); err == nil && vInfo.Size() == entry.Size {
-			if sum, err := hashFileSHA256(versioned); err == nil && sum == entry.SHA256 {
+			if sum, err := hashFile(versioned); err == nil && sum == entry.Hash {
 				return "skip", versioned, nil
 			}
 		}
@@ -539,7 +538,7 @@ func downloadDirect(ctx context.Context, client *http.Client, serverURL string, 
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	h := sha256.New()
+	h := newFastHasher()
 	mw := io.MultiWriter(f, h)
 	buf := make([]byte, 1024*1024)
 	if _, err := io.CopyBuffer(mw, resp.Body, buf); err != nil {
@@ -551,9 +550,9 @@ func downloadDirect(ctx context.Context, client *http.Client, serverURL string, 
 	}
 
 	got := hex.EncodeToString(h.Sum(nil))
-	if entry.SHA256 != "" && got != entry.SHA256 {
+	if entry.Hash != "" && got != entry.Hash {
 		_ = os.Remove(partPath)
-		return fmt.Errorf("sha256 mismatch: got %s want %s", got, entry.SHA256)
+		return fmt.Errorf("hash mismatch: got %s want %s", got, entry.Hash)
 	}
 	if err := finalizePart(partPath, dest, entry.Mtime); err != nil {
 		return err
@@ -673,7 +672,7 @@ func downloadSegmented(
 					if end >= entry.Size {
 						end = entry.Size - 1
 					}
-					if err := fetchChunk(dlCtx, client, targetURL, entry.SHA256, start, end, f, buf, &downloadedBytes); err != nil {
+					if err := fetchChunk(dlCtx, client, targetURL, entry.Hash, start, end, f, buf, &downloadedBytes); err != nil {
 						stateMu.Lock()
 						if firstErr == nil {
 							firstErr = fmt.Errorf("chunk %d [%d-%d]: %w", idx, start, end, err)
@@ -704,14 +703,14 @@ func downloadSegmented(
 		return resumed, err
 	}
 
-	got, err := hashFileSHA256(partPath)
+	got, err := hashFile(partPath)
 	if err != nil {
 		return resumed, err
 	}
-	if entry.SHA256 != "" && got != entry.SHA256 {
+	if entry.Hash != "" && got != entry.Hash {
 		_ = os.Remove(partPath)
 		_ = os.Remove(statePath)
-		return resumed, fmt.Errorf("sha256 mismatch: got %s want %s", got, entry.SHA256)
+		return resumed, fmt.Errorf("hash mismatch: got %s want %s", got, entry.Hash)
 	}
 
 	if err := finalizePart(partPath, dest, entry.Mtime); err != nil {
@@ -727,7 +726,7 @@ func fetchChunk(
 	ctx context.Context,
 	client *http.Client,
 	targetURL string,
-	sha string,
+	hashSum string,
 	start, end int64,
 	f *os.File,
 	buf []byte,
@@ -738,8 +737,8 @@ func fetchChunk(
 		return err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
-	if sha != "" {
-		req.Header.Set("If-Range", `"`+sha+`"`)
+	if hashSum != "" {
+		req.Header.Set("If-Range", `"`+hashSum+`"`)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -786,7 +785,7 @@ func loadOrInitPartState(partPath, statePath string, entry FileEntry, chunkSize 
 			var st partState
 			if json.Unmarshal(raw, &st) == nil &&
 				st.Size == entry.Size &&
-				st.SHA256 == entry.SHA256 &&
+				st.Hash == entry.Hash &&
 				st.ChunkSize == chunkSize &&
 				len(st.Done) == numChunks {
 				return &st, true, nil
@@ -795,7 +794,7 @@ func loadOrInitPartState(partPath, statePath string, entry FileEntry, chunkSize 
 	}
 	st := &partState{
 		Size:      entry.Size,
-		SHA256:    entry.SHA256,
+		Hash:      entry.Hash,
 		ChunkSize: chunkSize,
 		Done:      make([]bool, numChunks),
 	}
