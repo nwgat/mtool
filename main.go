@@ -258,6 +258,9 @@ func cmdSync(args []string) error {
 	if cfg.Sync.Push != nil {
 		opts.push = *cfg.Sync.Push
 	}
+	if cfg.Sync.PushOnly != nil {
+		opts.pushOnly = *cfg.Sync.PushOnly
+	}
 	if cfg.Sync.Cache != "" {
 		opts.cachePath = cfg.Sync.Cache
 	}
@@ -285,6 +288,7 @@ func cmdSync(args []string) error {
 	fs.StringVar(&opts.onConflict, "on-conflict", opts.onConflict, "action when remote file differs from local: overwrite, skip, or version")
 	fs.StringVar(&intervalStr, "interval", intervalStr, "poll interval (e.g. 60m, 5m, 30s); 0 runs once")
 	fs.BoolVar(&opts.push, "push", opts.push, "subscribe to server SSE push notifications for immediate sync")
+	fs.BoolVar(&opts.pushOnly, "push-only", opts.pushOnly, "disable periodic polling; sync on start to catch up and wait for server SSE pushes")
 	fs.BoolVar(&opts.dry, "dry", opts.dry, "dry run: list planned actions without making any changes")
 	fs.StringVar(&opts.cachePath, "cache", opts.cachePath, "path to local checksum cache file (empty disables)")
 	fs.BoolVar(&daemon, "d", daemon, "run in the background (daemonize)")
