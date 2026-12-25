@@ -114,6 +114,14 @@ func cmdServe(args []string) error {
 
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	var configFlag string
+	var daemon bool
+	logPath := "mtool-serve.log"
+	if cfg.Serve.Daemon != nil {
+		daemon = *cfg.Serve.Daemon
+	}
+	if cfg.Serve.Log != "" {
+		logPath = cfg.Serve.Log
+	}
 	fs.StringVar(&configFlag, "config", cfgPath, "path to config.json")
 	fs.StringVar(&opts.dir, "dir", opts.dir, "directory to serve")
 	fs.StringVar(&opts.addr, "addr", opts.addr, "listen address")
@@ -122,6 +130,8 @@ func cmdServe(args []string) error {
 	fs.StringVar(&opts.keyPath, "key", opts.keyPath, "optional separate server TLS private key")
 	fs.BoolVar(&opts.push, "push", opts.push, "enable SSE push notifications for new/changed files")
 	fs.StringVar(&watchStr, "watch-interval", watchStr, "directory watch interval for push notifications")
+	fs.BoolVar(&daemon, "d", daemon, "run in the background (daemonize)")
+	fs.StringVar(&logPath, "log", logPath, "log file path when running with -d")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -136,6 +146,14 @@ func cmdServe(args []string) error {
 		opts.watchInterval = d
 	} else if !opts.push || watchStr == "0" {
 		opts.watchInterval = 0
+	}
+	if daemon && !isDaemonChild() {
+		pid, err := startDaemon(logPath)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("mtool serve started in background (pid=%d, log=%s)\n", pid, logPath)
+		return nil
 	}
 	return runServe(opts)
 }
@@ -195,6 +213,14 @@ func cmdSync(args []string) error {
 
 	fs := flag.NewFlagSet("sync", flag.ExitOnError)
 	var configFlag string
+	var daemon bool
+	logPath := "mtool-sync.log"
+	if cfg.Sync.Daemon != nil {
+		daemon = *cfg.Sync.Daemon
+	}
+	if cfg.Sync.Log != "" {
+		logPath = cfg.Sync.Log
+	}
 	fs.StringVar(&configFlag, "config", cfgPath, "path to config.json")
 	fs.StringVar(&opts.serverURL, "url", opts.serverURL, "server IP, hostname, or URL (assumes https:// and port 21022)")
 	fs.StringVar(&opts.dir, "dir", opts.dir, "local destination directory")
@@ -207,6 +233,8 @@ func cmdSync(args []string) error {
 	fs.StringVar(&opts.onConflict, "on-conflict", opts.onConflict, "action when remote file differs from local: overwrite, skip, or version")
 	fs.StringVar(&intervalStr, "interval", intervalStr, "poll interval (e.g. 60m, 5m, 30s); 0 runs once")
 	fs.BoolVar(&opts.push, "push", opts.push, "subscribe to server SSE push notifications for immediate sync")
+	fs.BoolVar(&daemon, "d", daemon, "run in the background (daemonize)")
+	fs.StringVar(&logPath, "log", logPath, "log file path when running with -d")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -229,6 +257,15 @@ func cmdSync(args []string) error {
 			return fmt.Errorf("invalid --interval: %w", err)
 		}
 		opts.interval = d
+	}
+
+	if daemon && !isDaemonChild() {
+		pid, err := startDaemon(logPath)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("mtool sync started in background (pid=%d, log=%s)\n", pid, logPath)
+		return nil
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
