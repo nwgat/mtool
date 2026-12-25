@@ -25,7 +25,7 @@ CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -buildvcs=false -tags
 
 ### 1. Generate mTLS certificates (Ed25519)
 ```bash
-./mtool keygen --out ./certs --hosts "backup.example.com,10.0.0.5,localhost,127.0.0.1"
+./mtool keygen --out ./.mtool/certs --hosts "backup.example.com,10.0.0.5,localhost,127.0.0.1"
 ```
 This creates:
 - `ca.crt` / `ca.key` (distribute `ca.crt`; keep `ca.key` offline/private)
@@ -34,17 +34,17 @@ This creates:
 
 To issue an extra client certificate later:
 ```bash
-./mtool keygen --out ./certs --client-only --client-name laptop
+./mtool keygen --out ./.mtool/certs --client-only --client-name laptop
 ```
 
 ### 2. Start the server
-Listens on `:21022` and reads `./certs/ca.crt` + `./certs/server.pem` by default:
+Listens on `:21022` and reads `.mtool/certs/ca.crt` + `.mtool/certs/server.pem` by default:
 ```bash
 ./mtool serve /data/export
 ```
 
 ### 3. Sync from server to local
-Pass just the IP (and optional local dir, defaulting to `.`). Assumes `https://`, port `21022`, `--interval 60m`, `--workers 8`, `--chunk-mb 8`, `./certs/ca.crt`, and `./certs/client.pem`:
+Pass just the IP (and optional local dir, defaulting to `.`). Assumes `https://`, port `21022`, `--interval 60m`, `--workers 8`, `--chunk-mb 8`, `.mtool/certs/ca.crt`, and `.mtool/certs/client.pem`:
 ```bash
 ./mtool sync 10.0.0.5 /data/local
 ```
@@ -62,25 +62,25 @@ When a file with the same path changes on the server, choose behavior with `--on
 
 Separate cert/key files are still supported if you pass `--key`.
 
-## Config file (`config.json`)
+## Config file (`.mtool/config.json`)
 
-`mtool` automatically loads `./config.json` if present (or pass `--config /path/to/config.json`). CLI flags override values from `config.json`.
+`mtool` automatically loads `./.mtool/config.json` if present (or pass `--config /path/to/config.json`). CLI flags override values from `config.json`.
 
 ```json
 {
   "serve": {
     "dir": "/data/export",
     "addr": ":21022",
-    "ca": "./certs/ca.crt",
-    "cert": "./certs/server.pem",
+    "ca": ".mtool/certs/ca.crt",
+    "cert": ".mtool/certs/server.pem",
     "push": true,
     "watch_interval": "5s"
   },
   "sync": {
     "url": "10.0.0.5",
     "dir": "/data/local",
-    "ca": "./certs/ca.crt",
-    "cert": "./certs/client.pem",
+    "ca": ".mtool/certs/ca.crt",
+    "cert": ".mtool/certs/client.pem",
     "workers": 8,
     "chunk_mb": 8,
     "threshold_mb": 8,
@@ -91,7 +91,7 @@ Separate cert/key files are still supported if you pass `--key`.
 }
 ```
 
-With `config.json` in the working directory, you can simply run:
+With `.mtool/config.json` in the working directory, you can simply run:
 ```bash
 ./mtool serve
 ./mtool sync

@@ -813,6 +813,23 @@ func TestIsTerminalAndUseInPlaceProgress(t *testing.T) {
 	}
 }
 
+func TestMtoolDirDefaultsAndInternalFilter(t *testing.T) {
+	if defaultConfigPath != ".mtool/config.json" {
+		t.Fatalf("expected defaultConfigPath=.mtool/config.json, got %q", defaultConfigPath)
+	}
+	if defaultCertsDir != ".mtool/certs" {
+		t.Fatalf("expected defaultCertsDir=.mtool/certs, got %q", defaultCertsDir)
+	}
+	for _, p := range []string{".mtool", ".mtool/config.json", ".mtool/certs/ca.key", ".mtool/certs/server.pem"} {
+		if !isInternalFile(p) {
+			t.Fatalf("expected %q to be treated as internal", p)
+		}
+	}
+	if isInternalFile("movies/clip.mkv") {
+		t.Fatalf("expected normal file not to be treated as internal")
+	}
+}
+
 func TestParseServeDirs(t *testing.T) {
 	base := t.TempDir()
 	dirA := filepath.Join(base, "anime")

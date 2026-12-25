@@ -7,7 +7,11 @@ import (
 	"strings"
 )
 
-const defaultConfigPath = "config.json"
+const (
+	defaultMtoolDir   = ".mtool"
+	defaultConfigPath = ".mtool/config.json"
+	defaultCertsDir   = ".mtool/certs"
+)
 
 type appConfig struct {
 	Serve serveConfig `json:"serve"`
