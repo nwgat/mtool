@@ -6,6 +6,7 @@ Portable, zero-dependency Go tool for **append-only** file syncing over HTTPS wi
 - Large files are fetched concurrently in HTTP `Range` segments across **multiple TCP connections** (HTTP/1.1 mode to avoid single-connection HTTP/2 bottlenecks), written to `.incomplete` with resume via `.incomplete.state`.
 - Verified with SHA-256 and atomically renamed into place.
 - Assumes `https://` and port `21022` by default, with `workers=8` and `chunk-mb=8`.
+- **Push notifications:** `mtool serve` watches for new/updated files and notifies connected clients immediately over mTLS SSE (`GET /events`), with `--interval 60m` as a fallback.
 
 ## Build (portable static binary)
 

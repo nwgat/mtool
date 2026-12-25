@@ -3,12 +3,18 @@ package main
 import (
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
+
+const defaultWatchInterval = 5 * time.Second
 
 type serveOptions struct {
 	dir      string
@@ -18,10 +24,124 @@ type serveOptions struct {
 	keyPath  string
 }
 
+type eventHub struct {
+	mu      sync.Mutex
+	clients map[chan string]struct{}
+}
+
+func newEventHub() *eventHub {
+	return &eventHub{clients: make(map[chan string]struct{})}
+}
+
+func (h *eventHub) subscribe() chan string {
+	ch := make(chan string, 1)
+	h.mu.Lock()
+	h.clients[ch] = struct{}{}
+	h.mu.Unlock()
+	return ch
+}
+
+func (h *eventHub) unsubscribe(ch chan string) {
+	h.mu.Lock()
+	delete(h.clients, ch)
+	h.mu.Unlock()
+}
+
+func (h *eventHub) broadcast(msg string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ch := range h.clients {
+		select {
+		case ch <- msg:
+		default:
+			// Client already has a pending notification; coalesce.
+		}
+	}
+}
+
+type fileMeta struct {
+	size  int64
+	mtime int64
+}
+
+func snapshotDir(root string) (map[string]fileMeta, error) {
+	snap := make(map[string]fileMeta)
+	err := filepath.WalkDir(root, func(fullPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		relOS, err := filepath.Rel(root, fullPath)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(relOS)
+		if strings.HasSuffix(relSlash, ".incomplete") || strings.HasSuffix(relSlash, ".incomplete.state") {
+			return nil
+		}
+		snap[relSlash] = fileMeta{size: info.Size(), mtime: info.ModTime().UnixNano()}
+		return nil
+	})
+	return snap, err
+}
+
+func hasNewOrChanged(prev, cur map[string]fileMeta) bool {
+	for path, meta := range cur {
+		if old, ok := prev[path]; !ok || old != meta {
+			return true
+		}
+	}
+	return false
+}
+
+func watchDir(root string, interval time.Duration, hub *eventHub, stop <-chan struct{}) {
+	prev, err := snapshotDir(root)
+	if err != nil {
+		log.Printf("watch initial snapshot error: %v", err)
+		prev = make(map[string]fileMeta)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			cur, err := snapshotDir(root)
+			if err != nil {
+				log.Printf("watch snapshot error: %v", err)
+				continue
+			}
+			if hasNewOrChanged(prev, cur) {
+				hub.broadcast(fmt.Sprintf("%d", time.Now().Unix()))
+			}
+			prev = cur
+		}
+	}
+}
+
 func newServerHandler(dir string) (http.Handler, error) {
+	return newServerHandlerWithWatch(dir, defaultWatchInterval, nil)
+}
+
+func newServerHandlerWithWatch(dir string, watchInterval time.Duration, stop <-chan struct{}) (http.Handler, error) {
 	mb, err := newManifestBuilder(dir)
 	if err != nil {
 		return nil, err
+	}
+
+	hub := newEventHub()
+	if watchInterval > 0 {
+		go watchDir(mb.root, watchInterval, hub, stop)
 	}
 
 	mux := http.NewServeMux()
@@ -39,6 +159,45 @@ func newServerHandler(dir string) (http.Handler, error) {
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(entries); err != nil {
 			log.Printf("write manifest error: %v", err)
+		}
+	})
+
+	// Server-Sent Events stream notifying clients when new or updated files appear.
+	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+
+		ch := hub.subscribe()
+		defer hub.unsubscribe(ch)
+
+		// Flush headers immediately so clients know the stream is established.
+		_, _ = fmt.Fprint(w, ": connected\n\n")
+		flusher.Flush()
+
+		ping := time.NewTicker(30 * time.Second)
+		defer ping.Stop()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case msg := <-ch:
+				if _, err := fmt.Fprintf(w, "event: update\ndata: %s\n\n", msg); err != nil {
+					return
+				}
+				flusher.Flush()
+			case <-ping.C:
+				if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+					return
+				}
+				flusher.Flush()
+			}
 		}
 	})
 
@@ -103,7 +262,10 @@ func runServe(opts serveOptions) error {
 	if err != nil {
 		return err
 	}
-	handler, err := newServerHandler(opts.dir)
+	stop := make(chan struct{})
+	defer close(stop)
+
+	handler, err := newServerHandlerWithWatch(opts.dir, defaultWatchInterval, stop)
 	if err != nil {
 		return err
 	}
@@ -115,13 +277,11 @@ func runServe(opts serveOptions) error {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	// Disable HTTP/2 only? No, let server negotiate normally; clients that want
-	// multi-connection segmented speed can choose HTTP/1.1 themselves.
 	if srv.TLSConfig == nil {
 		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 
-	log.Printf("mtool serve listening on https://%s (mTLS required) serving %s", opts.addr, opts.dir)
+	log.Printf("mtool serve listening on https://%s (mTLS required, SSE push enabled) serving %s", opts.addr, opts.dir)
 	// Cert and key are already loaded in tlsCfg.Certificates.
 	return srv.ListenAndServeTLS("", "")
 }

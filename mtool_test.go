@@ -351,3 +351,87 @@ func TestNormalizeServerURL(t *testing.T) {
 		t.Errorf("expected error for empty URL")
 	}
 }
+
+func TestPushNotificationTriggersSync(t *testing.T) {
+	base := t.TempDir()
+	certsDir := filepath.Join(base, "certs")
+	srvDir := filepath.Join(base, "server")
+	cliDir := filepath.Join(base, "client")
+
+	for _, d := range []string{srvDir, cliDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := runKeygen(keygenOptions{
+		outDir:     certsDir,
+		hosts:      "localhost,127.0.0.1",
+		days:       30,
+		clientName: "client",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srvTLS, err := newServerTLSConfig(
+		filepath.Join(certsDir, "ca.crt"),
+		filepath.Join(certsDir, "server.pem"),
+		"",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stopWatch := make(chan struct{})
+	t.Cleanup(func() { close(stopWatch) })
+	handler, err := newServerHandlerWithWatch(srvDir, 100*time.Millisecond, stopWatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = srvTLS
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runSync(ctx, syncOptions{
+			serverURL:   srv.URL,
+			dir:         cliDir,
+			caPath:      filepath.Join(certsDir, "ca.crt"),
+			certPath:    filepath.Join(certsDir, "client.pem"),
+			workers:     4,
+			chunkMB:     1,
+			thresholdMB: 2,
+			onConflict:  "overwrite",
+			// Long poll interval so only SSE push can deliver the new file promptly.
+			interval: 10 * time.Minute,
+		})
+	}()
+
+	// Wait briefly for the SSE listener to connect before adding a file.
+	time.Sleep(250 * time.Millisecond)
+
+	want := []byte("pushed immediately via SSE")
+	if err := os.WriteFile(filepath.Join(srvDir, "live.txt"), want, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dest := filepath.Join(cliDir, "live.txt")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, err := os.ReadFile(dest)
+		if err == nil && bytes.Equal(got, want) {
+			cancel()
+			<-errCh
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	<-errCh
+	t.Fatalf("timed out waiting for SSE push to sync live.txt")
+}
