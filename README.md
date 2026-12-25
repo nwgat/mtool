@@ -93,18 +93,30 @@ Separate cert/key files are still supported if you pass `--key`.
 }
 ```
 
-### Multiple directories (mapped mounts)
+## Quick Setup (server + client with mapped dirs)
 
-Use `dirs` instead of `dir` to serve multiple source directories under named mount prefixes and sync each prefix directly to its own local path. Do not set both `dir` and `dirs` in the same block.
+### 1. Generate certs once (e.g. on the server)
 
-**Server** (`.mtool/config.json`):
+```bash
+./mtool keygen --out ./.mtool/certs --hosts "backup.example.com,localhost,127.0.0.1"
+```
+
+Keep `ca.key` private. Copy these two files to the client under `./.mtool/certs/`:
+- `.mtool/certs/ca.crt`
+- `.mtool/certs/client.pem`
+
+### 2. Server (`backup.example.com`)
+
+Save as `.mtool/config.json`:
 
 ```json
 {
   "serve": {
     "dirs": {
-      "media": "/data/source/media",
-      "docs": "/data/source/docs",
+      "anime": "/data/source/anime",
+      "tv": "/data/source/tv",
+      "tv_hdr": "/data/source/tv_hdr",
+      "movies_hdr": "/data/source/movies_hdr",
       "configs": "/data/source/configs"
     },
     "addr": ":21022",
@@ -116,16 +128,30 @@ Use `dirs` instead of `dir` to serve multiple source directories under named mou
 }
 ```
 
-**Client** (`.mtool/config.json`):
+Run it (reads `./.mtool/config.json` automatically):
+
+```bash
+./mtool serve
+# or in the background:
+./mtool serve -d --log mtool-serve.log
+# or with an explicit path:
+./mtool serve --config /path/to/config.json
+```
+
+### 3. Client (`client-host`)
+
+Save as `.mtool/config.json`:
 
 ```json
 {
   "sync": {
     "url": "backup.example.com",
     "dirs": {
-      "media": "/data/dest/media",
-      "docs": "/mnt/archive/docs",
-      "configs": "/srv/backups/configs"
+      "anime": "/data/dest/anime",
+      "tv": "/data/dest/tv",
+      "tv_hdr": "/data/dest/tv_hdr",
+      "movies_hdr": "/data/dest/movies_hdr",
+      "configs": "/data/dest/configs"
     },
     "ca": ".mtool/certs/ca.crt",
     "cert": ".mtool/certs/client.pem",
@@ -139,21 +165,29 @@ Use `dirs` instead of `dir` to serve multiple source directories under named mou
 }
 ```
 
-Or pass repeatable `--dir name=/path` flags on the CLI:
+Run it:
 
 ```bash
-./mtool serve --dir media=/data/source/media --dir docs=/data/source/docs
-./mtool sync  --dir media=/data/dest/media   --dir docs=/mnt/archive/docs backup.example.com
-```
-
-Mount names must match between `serve.dirs` and `sync.dirs`; if a client omits a mount from `sync.dirs`, files under that prefix are skipped.
-
-With `.mtool/config.json` in the working directory, run:
-```bash
-./mtool serve
 ./mtool sync
 # or in the background:
-./mtool serve -d --log mtool-serve.log
 ./mtool sync -d --log mtool-sync.log
+# or run once and exit:
+./mtool sync --interval 0
+# or with an explicit path:
+./mtool sync --config /path/to/config.json
 ```
 
+### CLI alternative
+
+Pass repeatable `--dir name=/path` flags instead of `config.json`:
+
+```bash
+./mtool serve --dir anime=/data/source/anime --dir tv=/data/source/tv
+./mtool sync  --dir anime=/data/dest/anime   --dir tv=/data/dest/tv backup.example.com
+```
+
+### Notes
+- **Do not set both `dir` and `dirs`** in the same `serve` or `sync` block.
+- **Mount names must match** between `serve.dirs` and `sync.dirs`; if a client omits a mount from `sync.dirs`, files under that prefix are skipped.
+- **CLI flags override `config.json`**, e.g. `./mtool sync --workers 4 --interval 10m`.
+- **Append-only**: files removed on the server are kept locally.
