@@ -43,9 +43,15 @@ Listens on `:21022` and reads `./certs/ca.crt` + `./certs/server.pem` by default
 ```
 
 ### 3. Sync from server to local
-Pass just the IP (and optional local dir, defaulting to `.`). Assumes `https://`, port `21022`, `--workers 8`, `--chunk-mb 8`, `./certs/ca.crt`, and `./certs/client.pem`, and polls every 60 minutes:
+Pass just the IP (and optional local dir, defaulting to `.`). Assumes `https://`, port `21022`, `--interval 60m`, `--workers 8`, `--chunk-mb 8`, `./certs/ca.crt`, and `./certs/client.pem`:
 ```bash
 ./mtool sync 10.0.0.5 /data/local
+```
+
+Override the 60-minute default or run once (flags go before positional args):
+```bash
+./mtool sync --interval 5m 10.0.0.5 /data/local
+./mtool sync --interval 0 10.0.0.5 /data/local
 ```
 
 When a file with the same path changes on the server, choose behavior with `--on-conflict`:
