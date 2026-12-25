@@ -1,0 +1,582 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+type syncOptions struct {
+	serverURL   string
+	dir         string
+	caPath      string
+	certPath    string
+	keyPath     string
+	workers     int
+	chunkMB     int
+	thresholdMB int
+	onConflict  string // overwrite | skip | version
+	interval    time.Duration
+}
+
+type syncStats struct {
+	Downloaded int
+	Skipped    int
+	Resumed    int
+	Bytes      int64
+}
+
+type partState struct {
+	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256"`
+	ChunkSize int64  `json:"chunk_size"`
+	Done      []bool `json:"done"`
+}
+
+func newSyncHTTPClient(tlsCfg *tls.Config, maxConns int) *http.Client {
+	if maxConns < 4 {
+		maxConns = 4
+	}
+	tr := &http.Transport{
+		TLSClientConfig:     tlsCfg,
+		MaxIdleConns:        maxConns * 2,
+		MaxIdleConnsPerHost: maxConns * 2,
+		MaxConnsPerHost:     maxConns * 2,
+		// Disable HTTP/2 multiplexing so segmented Range workers use separate TCP connections.
+		ForceAttemptHTTP2: false,
+		TLSNextProto:      make(map[string]func(string, *tls.Conn) http.RoundTripper),
+		IdleConnTimeout:   90 * time.Second,
+	}
+	return &http.Client{
+		Transport: tr,
+	}
+}
+
+func runSync(ctx context.Context, opts syncOptions) error {
+	if opts.workers <= 0 {
+		opts.workers = 8
+	}
+	if opts.chunkMB <= 0 {
+		opts.chunkMB = 8
+	}
+	if opts.thresholdMB <= 0 {
+		opts.thresholdMB = 8
+	}
+	if opts.onConflict == "" {
+		opts.onConflict = "overwrite"
+	}
+	switch opts.onConflict {
+	case "overwrite", "skip", "version":
+	default:
+		return fmt.Errorf("invalid --on-conflict %q (use overwrite, skip, or version)", opts.onConflict)
+	}
+
+	tlsCfg, err := newClientTLSConfig(opts.caPath, opts.certPath, opts.keyPath)
+	if err != nil {
+		return err
+	}
+	client := newSyncHTTPClient(tlsCfg, opts.workers)
+
+	if err := os.MkdirAll(opts.dir, 0o755); err != nil {
+		return fmt.Errorf("create local dir: %w", err)
+	}
+
+	var lastETag string
+	doOnce := func() error {
+		stats, etag, err := syncOnce(ctx, client, opts, lastETag)
+		if err != nil {
+			return err
+		}
+		lastETag = etag
+		log.Printf("sync complete: downloaded=%d skipped=%d resumed=%d bytes=%d", stats.Downloaded, stats.Skipped, stats.Resumed, stats.Bytes)
+		return nil
+	}
+
+	if err := doOnce(); err != nil {
+		return err
+	}
+	if opts.interval <= 0 {
+		return nil
+	}
+
+	ticker := time.NewTicker(opts.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if err := doOnce(); err != nil {
+				log.Printf("sync error: %v", err)
+			}
+		}
+	}
+}
+
+func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevETag string) (syncStats, string, error) {
+	var stats syncStats
+	entries, etag, notModified, err := fetchManifest(ctx, client, opts.serverURL, prevETag)
+	if err != nil {
+		return stats, prevETag, err
+	}
+	if notModified {
+		return stats, etag, nil
+	}
+
+	chunkSize := int64(opts.chunkMB) * 1024 * 1024
+	threshold := int64(opts.thresholdMB) * 1024 * 1024
+
+	// Never delete local files. Only download new or modified remote entries.
+	var small []FileEntry
+	for _, entry := range entries {
+		dest, err := resolveSafePath(opts.dir, entry.Path)
+		if err != nil {
+			return stats, prevETag, fmt.Errorf("unsafe manifest path %q: %w", entry.Path, err)
+		}
+
+		action, finalDest, err := decideAction(dest, entry, opts.onConflict)
+		if err != nil {
+			return stats, prevETag, fmt.Errorf("check %s: %w", entry.Path, err)
+		}
+		if action == "skip" {
+			stats.Skipped++
+			continue
+		}
+
+		if entry.Size >= threshold {
+			resumed, err := downloadSegmented(ctx, client, opts.serverURL, entry, finalDest, opts.workers, chunkSize)
+			if err != nil {
+				return stats, prevETag, fmt.Errorf("download %s: %w", entry.Path, err)
+			}
+			stats.Downloaded++
+			stats.Bytes += entry.Size
+			if resumed {
+				stats.Resumed++
+			}
+		} else {
+			small = append(small, entry)
+		}
+	}
+
+	if len(small) > 0 {
+		if err := downloadSmallBatch(ctx, client, opts, small, &stats); err != nil {
+			return stats, prevETag, err
+		}
+	}
+
+	return stats, etag, nil
+}
+
+func downloadSmallBatch(ctx context.Context, client *http.Client, opts syncOptions, entries []FileEntry, stats *syncStats) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ch := make(chan FileEntry, len(entries))
+	for _, e := range entries {
+		ch <- e
+	}
+	close(ch)
+
+	workerCount := opts.workers
+	if len(entries) < workerCount {
+		workerCount = len(entries)
+	}
+
+	var mu sync.Mutex
+	var firstErr error
+	var wg sync.WaitGroup
+
+	for range workerCount {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for entry := range ch {
+				dest, err := resolveSafePath(opts.dir, entry.Path)
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					mu.Unlock()
+					return
+				}
+				_, finalDest, err := decideAction(dest, entry, opts.onConflict)
+				if err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+						cancel()
+					}
+					mu.Unlock()
+					return
+				}
+				if err := downloadDirect(ctx, client, opts.serverURL, entry, finalDest); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = fmt.Errorf("download %s: %w", entry.Path, err)
+						cancel()
+					}
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				stats.Downloaded++
+				stats.Bytes += entry.Size
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
+}
+
+func decideAction(dest string, entry FileEntry, onConflict string) (string, string, error) {
+	info, err := os.Stat(dest)
+	if os.IsNotExist(err) {
+		return "download", dest, nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if info.Size() == entry.Size {
+		sum, err := hashFileSHA256(dest)
+		if err != nil {
+			return "", "", err
+		}
+		if sum == entry.SHA256 {
+			return "skip", dest, nil
+		}
+	}
+
+	switch onConflict {
+	case "skip":
+		return "skip", dest, nil
+	case "version":
+		short := entry.SHA256
+		if len(short) > 8 {
+			short = short[:8]
+		}
+		ext := filepath.Ext(dest)
+		base := strings.TrimSuffix(dest, ext)
+		versioned := base + "." + short + ext
+		if vInfo, err := os.Stat(versioned); err == nil && vInfo.Size() == entry.Size {
+			if sum, err := hashFileSHA256(versioned); err == nil && sum == entry.SHA256 {
+				return "skip", versioned, nil
+			}
+		}
+		return "download", versioned, nil
+	default:
+		return "download", dest, nil
+	}
+}
+
+func fetchManifest(ctx context.Context, client *http.Client, serverURL, ifNoneMatch string) ([]FileEntry, string, bool, error) {
+	u := strings.TrimRight(serverURL, "/") + "/manifest.json"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if ifNoneMatch != "" {
+		req.Header.Set("If-None-Match", ifNoneMatch)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", false, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotModified {
+		return nil, ifNoneMatch, true, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, "", false, fmt.Errorf("manifest HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var entries []FileEntry
+	if err := json.NewDecoder(resp.Body).Decode(&entries); err != nil {
+		return nil, "", false, fmt.Errorf("decode manifest: %w", err)
+	}
+	return entries, resp.Header.Get("ETag"), false, nil
+}
+
+func fileURL(serverURL, relSlash string) string {
+	parts := strings.Split(path.Clean(relSlash), "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return strings.TrimRight(serverURL, "/") + "/files/" + strings.Join(parts, "/")
+}
+
+func downloadDirect(ctx context.Context, client *http.Client, serverURL string, entry FileEntry, dest string) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	partPath := dest + ".part"
+	f, err := os.Create(partPath)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL(serverURL, entry.Path), nil)
+	if err != nil {
+		f.Close()
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		f.Close()
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		f.Close()
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+
+	h := sha256.New()
+	mw := io.MultiWriter(f, h)
+	buf := make([]byte, 1024*1024)
+	if _, err := io.CopyBuffer(mw, resp.Body, buf); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+
+	got := hex.EncodeToString(h.Sum(nil))
+	if entry.SHA256 != "" && got != entry.SHA256 {
+		_ = os.Remove(partPath)
+		return fmt.Errorf("sha256 mismatch: got %s want %s", got, entry.SHA256)
+	}
+	return finalizePart(partPath, dest, entry.Mtime)
+}
+
+func downloadSegmented(
+	ctx context.Context,
+	client *http.Client,
+	serverURL string,
+	entry FileEntry,
+	dest string,
+	workers int,
+	chunkSize int64,
+) (bool, error) {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return false, err
+	}
+
+	partPath := dest + ".part"
+	statePath := dest + ".part.state"
+
+	numChunks := int((entry.Size + chunkSize - 1) / chunkSize)
+	if numChunks < 1 {
+		numChunks = 1
+	}
+
+	state, resumed, err := loadOrInitPartState(partPath, statePath, entry, chunkSize, numChunks)
+	if err != nil {
+		return false, err
+	}
+
+	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return resumed, err
+	}
+	if err := f.Truncate(entry.Size); err != nil {
+		f.Close()
+		return resumed, err
+	}
+
+	jobs := make(chan int, numChunks)
+	for i := range numChunks {
+		if !state.Done[i] {
+			jobs <- i
+		}
+	}
+	close(jobs)
+
+	if len(jobs) > 0 {
+		dlCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		var stateMu sync.Mutex
+		var firstErr error
+		var wg sync.WaitGroup
+
+		nWorkers := workers
+		if len(jobs) < nWorkers {
+			nWorkers = len(jobs)
+		}
+		targetURL := fileURL(serverURL, entry.Path)
+
+		for range nWorkers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				buf := make([]byte, 256*1024)
+				for idx := range jobs {
+					start := int64(idx) * chunkSize
+					end := start + chunkSize - 1
+					if end >= entry.Size {
+						end = entry.Size - 1
+					}
+					if err := fetchChunk(dlCtx, client, targetURL, entry.SHA256, start, end, f, buf); err != nil {
+						stateMu.Lock()
+						if firstErr == nil {
+							firstErr = fmt.Errorf("chunk %d [%d-%d]: %w", idx, start, end, err)
+							cancel()
+						}
+						stateMu.Unlock()
+						return
+					}
+					stateMu.Lock()
+					state.Done[idx] = true
+					_ = savePartState(statePath, state)
+					stateMu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+
+		if firstErr != nil {
+			f.Close()
+			return resumed, firstErr
+		}
+	}
+
+	if err := f.Close(); err != nil {
+		return resumed, err
+	}
+
+	got, err := hashFileSHA256(partPath)
+	if err != nil {
+		return resumed, err
+	}
+	if entry.SHA256 != "" && got != entry.SHA256 {
+		_ = os.Remove(partPath)
+		_ = os.Remove(statePath)
+		return resumed, fmt.Errorf("sha256 mismatch: got %s want %s", got, entry.SHA256)
+	}
+
+	if err := finalizePart(partPath, dest, entry.Mtime); err != nil {
+		return resumed, err
+	}
+	_ = os.Remove(statePath)
+	return resumed, nil
+}
+
+func fetchChunk(
+	ctx context.Context,
+	client *http.Client,
+	targetURL string,
+	sha string,
+	start, end int64,
+	f *os.File,
+	buf []byte,
+) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
+	if sha != "" {
+		req.Header.Set("If-Range", `"`+sha+`"`)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusPartialContent {
+		return fmt.Errorf("expected HTTP 206 Partial Content, got %d", resp.StatusCode)
+	}
+
+	offset := start
+	expected := end - start + 1
+	var written int64
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			wn, writeErr := f.WriteAt(buf[:n], offset)
+			offset += int64(wn)
+			written += int64(wn)
+			if writeErr != nil {
+				return writeErr
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+	if written != expected {
+		return fmt.Errorf("short chunk write: got %d want %d", written, expected)
+	}
+	return nil
+}
+
+func loadOrInitPartState(partPath, statePath string, entry FileEntry, chunkSize int64, numChunks int) (*partState, bool, error) {
+	if _, err := os.Stat(partPath); err == nil {
+		if raw, err := os.ReadFile(statePath); err == nil {
+			var st partState
+			if json.Unmarshal(raw, &st) == nil &&
+				st.Size == entry.Size &&
+				st.SHA256 == entry.SHA256 &&
+				st.ChunkSize == chunkSize &&
+				len(st.Done) == numChunks {
+				return &st, true, nil
+			}
+		}
+	}
+	st := &partState{
+		Size:      entry.Size,
+		SHA256:    entry.SHA256,
+		ChunkSize: chunkSize,
+		Done:      make([]bool, numChunks),
+	}
+	if err := savePartState(statePath, st); err != nil {
+		return nil, false, err
+	}
+	return st, false, nil
+}
+
+func savePartState(statePath string, st *partState) error {
+	b, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	tmp := statePath + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, statePath)
+}
+
+func finalizePart(partPath, dest string, mtimeNano int64) error {
+	if err := os.Rename(partPath, dest); err != nil {
+		return err
+	}
+	if mtimeNano > 0 {
+		t := time.Unix(0, mtimeNano)
+		_ = os.Chtimes(dest, t, t)
+	}
+	return nil
+}
