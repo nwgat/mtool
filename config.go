@@ -33,9 +33,10 @@ type serveConfig struct {
 }
 
 type syncConfig struct {
-	URL         string `json:"url"`
-	Dir         string `json:"dir"`
-	CA          string `json:"ca"`
+	URL         string            `json:"url"`
+	Dir         string            `json:"dir"`
+	Dirs        map[string]string `json:"dirs,omitempty"`
+	CA          string            `json:"ca"`
 	Cert        string `json:"cert"`
 	Key         string `json:"key"`
 	Workers     int    `json:"workers"`

@@ -88,6 +88,7 @@ func normalizeServerURL(raw string) (string, error) {
 type syncOptions struct {
 	serverURL   string
 	dir         string
+	dirs        []serveRoot
 	caPath      string
 	certPath    string
 	keyPath     string
@@ -133,6 +134,48 @@ func newSyncHTTPClient(tlsCfg *tls.Config, maxConns int) *http.Client {
 	}
 }
 
+func syncRoots(opts syncOptions) ([]serveRoot, error) {
+	if len(opts.dirs) > 0 {
+		return opts.dirs, nil
+	}
+	if opts.dir == "" {
+		return nil, fmt.Errorf("at least one local destination directory is required")
+	}
+	abs, err := filepath.Abs(opts.dir)
+	if err != nil {
+		return nil, err
+	}
+	return []serveRoot{{path: abs}}, nil
+}
+
+// resolveSyncDest maps a manifest entry path to its local destination path.
+// For a single unprefixed root, all entries resolve under that root.
+// For named mount mappings, entries under an unmapped prefix return matched=false.
+func resolveSyncDest(roots []serveRoot, entryPath string) (dest string, matched bool, err error) {
+	if len(roots) == 1 && roots[0].name == "" {
+		dest, err = resolveSafePath(roots[0].path, entryPath)
+		return dest, err == nil, err
+	}
+	if entryPath == "" || strings.HasPrefix(entryPath, "/") || strings.Contains(entryPath, "\\") || strings.ContainsRune(entryPath, 0) {
+		return "", false, fmt.Errorf("invalid relative path: %q", entryPath)
+	}
+	cleaned := path.Clean(entryPath)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", false, fmt.Errorf("path escapes root: %q", entryPath)
+	}
+	mount, subRel, ok := strings.Cut(cleaned, "/")
+	if !ok {
+		return "", false, nil
+	}
+	for _, r := range roots {
+		if r.name == mount {
+			dest, err = resolveSafePath(r.path, subRel)
+			return dest, err == nil, err
+		}
+	}
+	return "", false, nil
+}
+
 func runSync(ctx context.Context, opts syncOptions) error {
 	normalized, err := normalizeServerURL(opts.serverURL)
 	if err != nil {
@@ -157,20 +200,28 @@ func runSync(ctx context.Context, opts syncOptions) error {
 		return fmt.Errorf("invalid --on-conflict %q (use overwrite, skip, or version)", opts.onConflict)
 	}
 
+	roots, err := syncRoots(opts)
+	if err != nil {
+		return err
+	}
+	opts.dirs = roots
+
 	tlsCfg, err := newClientTLSConfig(opts.caPath, opts.certPath, opts.keyPath)
 	if err != nil {
 		return err
 	}
 	client := newSyncHTTPClient(tlsCfg, opts.workers)
 
-	if err := os.MkdirAll(opts.dir, 0o755); err != nil {
-		return fmt.Errorf("create local dir: %w", err)
+	for _, r := range roots {
+		if err := os.MkdirAll(r.path, 0o755); err != nil {
+			return fmt.Errorf("create local dir %s: %w", r.path, err)
+		}
 	}
 
 	log.Printf("connecting to %s -> %s (workers=%d, chunk=%d MiB, interval=%s, push=%v)",
-		opts.serverURL, opts.dir, opts.workers, opts.chunkMB, opts.interval, opts.push)
+		opts.serverURL, formatServeRoots(roots), opts.workers, opts.chunkMB, opts.interval, opts.push)
 
-	localCache, err := newManifestBuilderWithCache(opts.dir, opts.cachePath)
+	localCache, err := newManifestBuilderForRoots(roots, opts.cachePath)
 	if err != nil {
 		return fmt.Errorf("init local cache: %w", err)
 	}
@@ -376,11 +427,20 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 	defer saveIfDirty()
 
 	// Never delete local files. Only download new or modified remote entries.
+	roots, err := syncRoots(opts)
+	if err != nil {
+		return stats, prevETag, err
+	}
+	opts.dirs = roots
+
 	var small []FileEntry
 	for _, entry := range entries {
-		dest, err := resolveSafePath(opts.dir, entry.Path)
+		dest, matched, err := resolveSyncDest(roots, entry.Path)
 		if err != nil {
 			return stats, prevETag, fmt.Errorf("unsafe manifest path %q: %w", entry.Path, err)
+		}
+		if !matched {
+			continue
 		}
 
 		action, finalDest, cachedChanged, err := decideAction(dest, entry, opts.onConflict, localCache)
@@ -438,6 +498,11 @@ func recordLocalHash(localCache *manifestBuilder, fullPath, sum string) {
 }
 
 func downloadSmallBatch(ctx context.Context, client *http.Client, opts syncOptions, entries []FileEntry, stats *syncStats, localCache *manifestBuilder) (bool, error) {
+	roots, err := syncRoots(opts)
+	if err != nil {
+		return false, err
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -462,7 +527,7 @@ func downloadSmallBatch(ctx context.Context, client *http.Client, opts syncOptio
 		go func() {
 			defer wg.Done()
 			for entry := range ch {
-				dest, err := resolveSafePath(opts.dir, entry.Path)
+				dest, matched, err := resolveSyncDest(roots, entry.Path)
 				if err != nil {
 					mu.Lock()
 					if firstErr == nil {
@@ -471,6 +536,9 @@ func downloadSmallBatch(ctx context.Context, client *http.Client, opts syncOptio
 					}
 					mu.Unlock()
 					return
+				}
+				if !matched {
+					continue
 				}
 				_, finalDest, cachedChanged, err := decideAction(dest, entry, opts.onConflict, localCache)
 				if err != nil {
