@@ -150,21 +150,24 @@ func newServerHandlerWithWatch(dir string, watchInterval time.Duration, stop <-c
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /manifest.json", func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		log.Printf("manifest: %s requested (scanning/hashing files...)", r.RemoteAddr)
 		entries, etag, err := mb.build()
 		if err != nil {
+			log.Printf("manifest error for %s: %v", r.RemoteAddr, err)
 			http.Error(w, "failed to build manifest: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("ETag", etag)
 		if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
-			log.Printf("manifest: %s (unchanged)", r.RemoteAddr)
+			log.Printf("manifest: %s (unchanged, took %s)", r.RemoteAddr, time.Since(start).Round(10*time.Millisecond))
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
-		log.Printf("manifest: %s (%d files)", r.RemoteAddr, len(entries))
+		log.Printf("manifest: %s (%d files, took %s)", r.RemoteAddr, len(entries), time.Since(start).Round(10*time.Millisecond))
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(entries); err != nil {
-			log.Printf("write manifest error: %v", err)
+			log.Printf("write manifest error for %s: %v", r.RemoteAddr, err)
 		}
 	})
 
@@ -225,23 +228,27 @@ func newServerHandlerWithWatch(dir string, watchInterval time.Duration, stop <-c
 		rel := r.PathValue("path")
 		full, err := resolveSafePath(mb.root, rel)
 		if err != nil {
+			log.Printf("file bad path from %s: %q: %v", r.RemoteAddr, rel, err)
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		f, err := os.Open(full)
 		if err != nil {
 			if os.IsNotExist(err) {
+				log.Printf("file not found for %s: %s", r.RemoteAddr, rel)
 				http.NotFound(w, r)
 				return
 			}
-			http.Error(w, "open failed", http.StatusInternalServerError)
+			log.Printf("file open error for %s (%s): %v", r.RemoteAddr, rel, err)
+			http.Error(w, "open failed: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		defer f.Close()
 
 		info, err := f.Stat()
 		if err != nil {
-			http.Error(w, "stat failed", http.StatusInternalServerError)
+			log.Printf("file stat error for %s (%s): %v", r.RemoteAddr, rel, err)
+			http.Error(w, "stat failed: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		if !info.Mode().IsRegular() {
@@ -254,7 +261,8 @@ func newServerHandlerWithWatch(dir string, watchInterval time.Duration, stop <-c
 		if !ok {
 			sum, err = hashFileSHA256(full)
 			if err != nil {
-				http.Error(w, "hash failed", http.StatusInternalServerError)
+				log.Printf("file hash error for %s (%s): %v", r.RemoteAddr, rel, err)
+				http.Error(w, "hash failed: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
 			mb.setCachedHash(rel, info.Size(), info.ModTime().UnixNano(), sum)

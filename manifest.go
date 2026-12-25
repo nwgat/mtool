@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -48,9 +49,12 @@ func newManifestBuilder(root string) (*manifestBuilder, error) {
 func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 	var entries []FileEntry
 	seen := make(map[string]struct{})
+	hashed := 0
+	count := 0
 
 	err := filepath.WalkDir(m.root, func(fullPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			log.Printf("manifest walk error at %s: %v", fullPath, walkErr)
 			return walkErr
 		}
 		if d.IsDir() {
@@ -59,6 +63,7 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 		// Skip symlinks and non-regular files to stay strictly inside root.
 		info, err := d.Info()
 		if err != nil {
+			log.Printf("manifest stat error at %s: %v", fullPath, err)
 			return err
 		}
 		if !info.Mode().IsRegular() {
@@ -77,11 +82,15 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 		size := info.Size()
 		mtime := info.ModTime().UnixNano()
 		seen[relSlash] = struct{}{}
+		count++
 
 		sum, ok := m.getCachedHash(relSlash, size, mtime)
 		if !ok {
+			hashed++
+			log.Printf("manifest: hashing file #%d: %s (%s)", count, relSlash, formatBytes(size))
 			sum, err = hashFileSHA256(fullPath)
 			if err != nil {
+				log.Printf("manifest: hash error for %s: %v", relSlash, err)
 				return fmt.Errorf("hash %s: %w", relSlash, err)
 			}
 			m.setCachedHash(relSlash, size, mtime, sum)
@@ -97,6 +106,9 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 	})
 	if err != nil {
 		return nil, "", err
+	}
+	if hashed > 0 {
+		log.Printf("manifest: finished hashing %d file(s) (%d total)", hashed, len(entries))
 	}
 
 	m.pruneCache(seen)

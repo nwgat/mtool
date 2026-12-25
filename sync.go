@@ -463,9 +463,27 @@ func fetchManifest(ctx context.Context, client *http.Client, serverURL, ifNoneMa
 	if ifNoneMatch != "" {
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
+
+	log.Printf("fetching manifest: %s", u)
+	waitDone := make(chan struct{})
+	start := time.Now()
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-waitDone:
+				return
+			case <-ticker.C:
+				log.Printf("still waiting for manifest from %s (%s elapsed; server may be hashing files...)", u, time.Since(start).Round(time.Second))
+			}
+		}
+	}()
+
 	resp, err := client.Do(req)
+	close(waitDone)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", false, fmt.Errorf("GET %s failed: %w", u, err)
 	}
 	defer resp.Body.Close()
 
@@ -474,11 +492,11 @@ func fetchManifest(ctx context.Context, client *http.Client, serverURL, ifNoneMa
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, "", false, fmt.Errorf("manifest HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, "", false, fmt.Errorf("manifest %s returned HTTP %d: %s", u, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var entries []FileEntry
 	if err := json.NewDecoder(resp.Body).Decode(&entries); err != nil {
-		return nil, "", false, fmt.Errorf("decode manifest: %w", err)
+		return nil, "", false, fmt.Errorf("decode manifest from %s: %w", u, err)
 	}
 	return entries, resp.Header.Get("ETag"), false, nil
 }
