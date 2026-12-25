@@ -66,6 +66,8 @@ Separate cert/key files are still supported if you pass `--key`.
 
 `mtool` automatically loads `./.mtool/config.json` if present (or pass `--config /path/to/config.json`). CLI flags override values from `config.json`.
 
+### Single directory
+
 ```json
 {
   "serve": {
@@ -77,7 +79,7 @@ Separate cert/key files are still supported if you pass `--key`.
     "watch_interval": "5s"
   },
   "sync": {
-    "url": "10.0.0.5",
+    "url": "backup.example.com",
     "dir": "/data/local",
     "ca": ".mtool/certs/ca.crt",
     "cert": ".mtool/certs/client.pem",
@@ -91,8 +93,101 @@ Separate cert/key files are still supported if you pass `--key`.
 }
 ```
 
-With `.mtool/config.json` in the working directory, you can simply run:
+## Quick Setup (server + client with mapped dirs)
+
+### 1. Generate certs once (e.g. on the server)
+
+```bash
+./mtool keygen --out ./.mtool/certs --hosts "backup.example.com,localhost,127.0.0.1"
+```
+
+Keep `ca.key` private. Copy these two files to the client under `./.mtool/certs/`:
+- `.mtool/certs/ca.crt`
+- `.mtool/certs/client.pem`
+
+### 2. Server (`backup.example.com`)
+
+Save as `.mtool/config.json`:
+
+```json
+{
+  "serve": {
+    "dirs": {
+      "anime": "/data/source/anime",
+      "tv": "/data/source/tv",
+      "tv_hdr": "/data/source/tv_hdr",
+      "movies_hdr": "/data/source/movies_hdr",
+      "configs": "/data/source/configs"
+    },
+    "addr": ":21022",
+    "ca": ".mtool/certs/ca.crt",
+    "cert": ".mtool/certs/server.pem",
+    "push": true,
+    "watch_interval": "5s"
+  }
+}
+```
+
+Run it (reads `./.mtool/config.json` automatically):
+
 ```bash
 ./mtool serve
-./mtool sync
+# or in the background:
+./mtool serve -d --log mtool-serve.log
+# or with an explicit path:
+./mtool serve --config /path/to/config.json
 ```
+
+### 3. Client (`client-host`)
+
+Save as `.mtool/config.json`:
+
+```json
+{
+  "sync": {
+    "url": "backup.example.com",
+    "dirs": {
+      "anime": "/data/dest/anime",
+      "tv": "/data/dest/tv",
+      "tv_hdr": "/data/dest/tv_hdr",
+      "movies_hdr": "/data/dest/movies_hdr",
+      "configs": "/data/dest/configs"
+    },
+    "ca": ".mtool/certs/ca.crt",
+    "cert": ".mtool/certs/client.pem",
+    "workers": 8,
+    "chunk_mb": 8,
+    "threshold_mb": 8,
+    "on_conflict": "overwrite",
+    "interval": "60m",
+    "push": true
+  }
+}
+```
+
+Run it:
+
+```bash
+./mtool sync
+# or in the background:
+./mtool sync -d --log mtool-sync.log
+# or run once and exit:
+./mtool sync --interval 0
+# or with an explicit path:
+./mtool sync --config /path/to/config.json
+```
+
+### CLI alternative
+
+Pass repeatable `--dir name=/path` flags instead of `config.json`:
+
+```bash
+./mtool serve --dir anime=/data/source/anime --dir tv=/data/source/tv
+./mtool sync  --dir anime=/data/dest/anime   --dir tv=/data/dest/tv backup.example.com
+```
+
+### Notes
+- **Do not set both `dir` and `dirs`** in the same `serve` or `sync` block.
+- **Mount names must match** between `serve.dirs` and `sync.dirs`; if a client omits a mount from `sync.dirs`, files under that prefix are skipped.
+- **CLI flags override `config.json`**, e.g. `./mtool sync --workers 4 --interval 10m`.
+- **Append-only**: files removed on the server are kept locally.
