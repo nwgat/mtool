@@ -79,6 +79,7 @@ type syncOptions struct {
 	onConflict  string // overwrite | skip | version
 	interval    time.Duration
 	push        bool
+	cachePath   string
 }
 
 type syncStats struct {
@@ -151,6 +152,11 @@ func runSync(ctx context.Context, opts syncOptions) error {
 	log.Printf("connecting to %s -> %s (workers=%d, chunk=%d MiB, interval=%s, push=%v)",
 		opts.serverURL, opts.dir, opts.workers, opts.chunkMB, opts.interval, opts.push)
 
+	localCache, err := newManifestBuilderWithCache(opts.dir, opts.cachePath)
+	if err != nil {
+		return fmt.Errorf("init local cache: %w", err)
+	}
+
 	var lastETag string
 	doOnce := func(force bool) error {
 		start := time.Now()
@@ -158,7 +164,7 @@ func runSync(ctx context.Context, opts syncOptions) error {
 		if force {
 			prev = ""
 		}
-		stats, etag, err := syncOnce(ctx, client, opts, prev)
+		stats, etag, err := syncOnce(ctx, client, opts, prev, localCache)
 		if err != nil {
 			return err
 		}
@@ -322,7 +328,7 @@ func readEventStream(ctx context.Context, client *http.Client, eventsURL string,
 	return true, scanner.Err()
 }
 
-func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevETag string) (syncStats, string, error) {
+func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevETag string, localCache *manifestBuilder) (syncStats, string, error) {
 	var stats syncStats
 	entries, etag, notModified, err := fetchManifest(ctx, client, opts.serverURL, prevETag)
 	if err != nil {
@@ -341,6 +347,15 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 
 	chunkSize := int64(opts.chunkMB) * 1024 * 1024
 	threshold := int64(opts.thresholdMB) * 1024 * 1024
+	cacheDirty := false
+	saveIfDirty := func() {
+		if cacheDirty && localCache != nil {
+			if err := localCache.saveCache(); err != nil {
+				log.Printf("cache: failed to save %s: %v", localCache.cachePath, err)
+			}
+		}
+	}
+	defer saveIfDirty()
 
 	// Never delete local files. Only download new or modified remote entries.
 	var small []FileEntry
@@ -350,9 +365,12 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 			return stats, prevETag, fmt.Errorf("unsafe manifest path %q: %w", entry.Path, err)
 		}
 
-		action, finalDest, err := decideAction(dest, entry, opts.onConflict)
+		action, finalDest, cachedChanged, err := decideAction(dest, entry, opts.onConflict, localCache)
 		if err != nil {
 			return stats, prevETag, fmt.Errorf("check %s: %w", entry.Path, err)
+		}
+		if cachedChanged {
+			cacheDirty = true
 		}
 		if action == "skip" {
 			log.Printf("skip: %s (%s, up to date)", entry.Path, formatBytes(entry.Size))
@@ -365,6 +383,8 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 			if err != nil {
 				return stats, prevETag, fmt.Errorf("download %s: %w", entry.Path, err)
 			}
+			recordLocalHash(localCache, finalDest, entry.Hash)
+			cacheDirty = true
 			stats.Downloaded++
 			stats.Bytes += entry.Size
 			if resumed {
@@ -376,7 +396,11 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 	}
 
 	if len(small) > 0 {
-		if err := downloadSmallBatch(ctx, client, opts, small, &stats); err != nil {
+		changed, err := downloadSmallBatch(ctx, client, opts, small, &stats, localCache)
+		if changed {
+			cacheDirty = true
+		}
+		if err != nil {
 			return stats, prevETag, err
 		}
 	}
@@ -384,7 +408,18 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 	return stats, etag, nil
 }
 
-func downloadSmallBatch(ctx context.Context, client *http.Client, opts syncOptions, entries []FileEntry, stats *syncStats) error {
+func recordLocalHash(localCache *manifestBuilder, fullPath, sum string) {
+	if localCache == nil || sum == "" {
+		return
+	}
+	info, err := os.Stat(fullPath)
+	if err != nil {
+		return
+	}
+	localCache.setCachedHash(fullPath, info.Size(), info.ModTime().UnixNano(), sum)
+}
+
+func downloadSmallBatch(ctx context.Context, client *http.Client, opts syncOptions, entries []FileEntry, stats *syncStats, localCache *manifestBuilder) (bool, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -401,6 +436,7 @@ func downloadSmallBatch(ctx context.Context, client *http.Client, opts syncOptio
 
 	var mu sync.Mutex
 	var firstErr error
+	var cacheDirty bool
 	var wg sync.WaitGroup
 
 	for range workerCount {
@@ -418,7 +454,7 @@ func downloadSmallBatch(ctx context.Context, client *http.Client, opts syncOptio
 					mu.Unlock()
 					return
 				}
-				_, finalDest, err := decideAction(dest, entry, opts.onConflict)
+				_, finalDest, cachedChanged, err := decideAction(dest, entry, opts.onConflict, localCache)
 				if err != nil {
 					mu.Lock()
 					if firstErr == nil {
@@ -427,6 +463,11 @@ func downloadSmallBatch(ctx context.Context, client *http.Client, opts syncOptio
 					}
 					mu.Unlock()
 					return
+				}
+				if cachedChanged {
+					mu.Lock()
+					cacheDirty = true
+					mu.Unlock()
 				}
 				if err := downloadDirect(ctx, client, opts.serverURL, entry, finalDest); err != nil {
 					mu.Lock()
@@ -437,7 +478,9 @@ func downloadSmallBatch(ctx context.Context, client *http.Client, opts syncOptio
 					mu.Unlock()
 					return
 				}
+				recordLocalHash(localCache, finalDest, entry.Hash)
 				mu.Lock()
+				cacheDirty = true
 				stats.Downloaded++
 				stats.Bytes += entry.Size
 				mu.Unlock()
@@ -445,30 +488,43 @@ func downloadSmallBatch(ctx context.Context, client *http.Client, opts syncOptio
 		}()
 	}
 	wg.Wait()
-	return firstErr
+	return cacheDirty, firstErr
 }
 
-func decideAction(dest string, entry FileEntry, onConflict string) (string, string, error) {
+func decideAction(dest string, entry FileEntry, onConflict string, localCache *manifestBuilder) (string, string, bool, error) {
+	cacheDirty := false
 	info, err := os.Stat(dest)
 	if os.IsNotExist(err) {
-		return "download", dest, nil
+		return "download", dest, false, nil
 	}
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if info.Size() == entry.Size {
-		sum, err := hashFile(dest)
-		if err != nil {
-			return "", "", err
+		mtime := info.ModTime().UnixNano()
+		var sum string
+		var ok bool
+		if localCache != nil {
+			sum, ok = localCache.getCachedHash(dest, info.Size(), mtime)
+		}
+		if !ok {
+			sum, err = hashFile(dest)
+			if err != nil {
+				return "", "", false, err
+			}
+			if localCache != nil {
+				localCache.setCachedHash(dest, info.Size(), mtime, sum)
+				cacheDirty = true
+			}
 		}
 		if sum == entry.Hash {
-			return "skip", dest, nil
+			return "skip", dest, cacheDirty, nil
 		}
 	}
 
 	switch onConflict {
 	case "skip":
-		return "skip", dest, nil
+		return "skip", dest, cacheDirty, nil
 	case "version":
 		short := entry.Hash
 		if len(short) > 8 {
@@ -478,13 +534,28 @@ func decideAction(dest string, entry FileEntry, onConflict string) (string, stri
 		base := strings.TrimSuffix(dest, ext)
 		versioned := base + "." + short + ext
 		if vInfo, err := os.Stat(versioned); err == nil && vInfo.Size() == entry.Size {
-			if sum, err := hashFile(versioned); err == nil && sum == entry.Hash {
-				return "skip", versioned, nil
+			vMtime := vInfo.ModTime().UnixNano()
+			var sum string
+			var ok bool
+			if localCache != nil {
+				sum, ok = localCache.getCachedHash(versioned, vInfo.Size(), vMtime)
+			}
+			if !ok {
+				if h, herr := hashFile(versioned); herr == nil {
+					sum = h
+					if localCache != nil {
+						localCache.setCachedHash(versioned, vInfo.Size(), vMtime, sum)
+						cacheDirty = true
+					}
+				}
+			}
+			if sum == entry.Hash {
+				return "skip", versioned, cacheDirty, nil
 			}
 		}
-		return "download", versioned, nil
+		return "download", versioned, cacheDirty, nil
 	default:
-		return "download", dest, nil
+		return "download", dest, cacheDirty, nil
 	}
 }
 

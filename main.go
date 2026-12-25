@@ -88,6 +88,7 @@ func cmdServe(args []string) error {
 		certPath:      "./certs/server.pem",
 		push:          true,
 		watchInterval: defaultWatchInterval,
+		cachePath:     defaultServeCachePath,
 	}
 	watchStr := defaultWatchInterval.String()
 	if cfg.Serve.Dir != "" {
@@ -111,6 +112,9 @@ func cmdServe(args []string) error {
 	if cfg.Serve.WatchInterval != "" {
 		watchStr = cfg.Serve.WatchInterval
 	}
+	if cfg.Serve.Cache != "" {
+		opts.cachePath = cfg.Serve.Cache
+	}
 
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	var configFlag string
@@ -130,6 +134,7 @@ func cmdServe(args []string) error {
 	fs.StringVar(&opts.keyPath, "key", opts.keyPath, "optional separate server TLS private key")
 	fs.BoolVar(&opts.push, "push", opts.push, "enable SSE push notifications for new/changed files")
 	fs.StringVar(&watchStr, "watch-interval", watchStr, "directory watch interval for push notifications")
+	fs.StringVar(&opts.cachePath, "cache", opts.cachePath, "path to checksum cache file (empty disables)")
 	fs.BoolVar(&daemon, "d", daemon, "run in the background (daemonize)")
 	fs.StringVar(&logPath, "log", logPath, "log file path when running with -d")
 	if err := fs.Parse(args); err != nil {
@@ -175,6 +180,7 @@ func cmdSync(args []string) error {
 		onConflict:  "overwrite",
 		interval:    60 * time.Minute,
 		push:        true,
+		cachePath:   defaultSyncCachePath,
 	}
 	intervalStr := "60m"
 	if cfg.Sync.URL != "" {
@@ -210,6 +216,9 @@ func cmdSync(args []string) error {
 	if cfg.Sync.Push != nil {
 		opts.push = *cfg.Sync.Push
 	}
+	if cfg.Sync.Cache != "" {
+		opts.cachePath = cfg.Sync.Cache
+	}
 
 	fs := flag.NewFlagSet("sync", flag.ExitOnError)
 	var configFlag string
@@ -233,6 +242,7 @@ func cmdSync(args []string) error {
 	fs.StringVar(&opts.onConflict, "on-conflict", opts.onConflict, "action when remote file differs from local: overwrite, skip, or version")
 	fs.StringVar(&intervalStr, "interval", intervalStr, "poll interval (e.g. 60m, 5m, 30s); 0 runs once")
 	fs.BoolVar(&opts.push, "push", opts.push, "subscribe to server SSE push notifications for immediate sync")
+	fs.StringVar(&opts.cachePath, "cache", opts.cachePath, "path to local checksum cache file (empty disables)")
 	fs.BoolVar(&daemon, "d", daemon, "run in the background (daemonize)")
 	fs.StringVar(&logPath, "log", logPath, "log file path when running with -d")
 	if err := fs.Parse(args); err != nil {

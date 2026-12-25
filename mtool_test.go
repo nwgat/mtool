@@ -552,3 +552,67 @@ func TestSyncWaitsForServerToReconnect(t *testing.T) {
 		t.Fatalf("expected sync to keep waiting until context cancel, got: %v", err)
 	}
 }
+
+func TestManifestCachePersistence(t *testing.T) {
+	base := t.TempDir()
+	srvDir := filepath.Join(base, "server")
+	cachePath := filepath.Join(base, "mtool-cache.json")
+	if err := os.MkdirAll(srvDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(srvDir, "alpha.bin")
+	if err := os.WriteFile(filePath, []byte("cached content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mb1, err := newManifestBuilderWithCache(srvDir, cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries1, etag1, err := mb1.build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries1) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries1))
+	}
+	if _, err := os.Stat(cachePath); err != nil {
+		t.Fatalf("expected cache file to be written: %v", err)
+	}
+
+	// Simulate server restart by creating a new manifestBuilder loading the same cache file.
+	mb2, err := newManifestBuilderWithCache(srvDir, cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachedSum, ok := mb2.getCachedHash("alpha.bin", info.Size(), info.ModTime().UnixNano())
+	if !ok || cachedSum != entries1[0].Hash {
+		t.Fatalf("expected cached hash %q on restart, got %q (ok=%v)", entries1[0].Hash, cachedSum, ok)
+	}
+	entries2, etag2, err := mb2.build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if etag1 != etag2 || entries2[0].Hash != entries1[0].Hash {
+		t.Fatalf("expected matching manifest after loading cache")
+	}
+
+	// Remove the file and verify pruned cache is persisted.
+	if err := os.Remove(filePath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := mb2.build(); err != nil {
+		t.Fatal(err)
+	}
+	mb3, err := newManifestBuilderWithCache(srvDir, cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := mb3.getCachedHash("alpha.bin", info.Size(), info.ModTime().UnixNano()); ok {
+		t.Fatalf("expected deleted file to be pruned from disk cache")
+	}
+}
