@@ -16,8 +16,12 @@ Portable, zero-dependency Go tool for **append-only** file syncing over HTTPS wi
 
 ### 1. Generate mTLS certificates (Ed25519)
 
+Writes to `./certs` by default and always includes `localhost` and `127.0.0.1`:
+
 ```bash
-./mtool keygen --out ./certs --hosts "backup.example.com,10.0.0.5,localhost,127.0.0.1"
+./mtool keygen 10.0.0.5
+# or multiple hosts:
+./mtool keygen backup.example.com 10.0.0.5
 ```
 
 This creates:
@@ -28,7 +32,7 @@ This creates:
 To issue an extra client certificate later:
 
 ```bash
-./mtool keygen --out ./certs --client-only --client-name laptop
+./mtool keygen --client-only laptop
 ```
 
 ### 2. Start the server
@@ -104,14 +108,14 @@ With `config.json` in the working directory:
 
 ## CLI Reference
 
-### `mtool keygen [flags]`
+### `mtool keygen [flags] [hosts...]`
 
 | Flag | Default | Description |
 |---|---|---|
 | `--out` | `./certs` | Output directory for certs and keys |
-| `--hosts` | `localhost,127.0.0.1` | Comma-separated DNS names and IPs for server cert SANs |
+| `--hosts` | `""` | Comma-separated DNS names/IPs (also accepted as positional args; `localhost` and `127.0.0.1` are always included) |
 | `--days` | `3650` | Certificate validity in days |
-| `--client-name` | `client` | Output base name (`<name>.pem`) and CN for client cert |
+| `--client-name` | `client` | Output base name (`<name>.pem`) and CN for client cert (also positional with `--client-only`) |
 | `--client-only` | `false` | Sign a new client cert using existing `ca.crt`/`ca.key` in `--out` |
 
 ### `mtool serve [flags] [dir]`

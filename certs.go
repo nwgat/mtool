@@ -153,16 +153,24 @@ func generateLeafCert(
 }
 
 func splitHosts(raw string) []string {
+	seen := make(map[string]struct{})
 	var out []string
-	for _, h := range strings.Split(raw, ",") {
+	add := func(h string) {
 		h = strings.TrimSpace(h)
-		if h != "" {
-			out = append(out, h)
+		if h == "" {
+			return
 		}
+		if _, ok := seen[h]; ok {
+			return
+		}
+		seen[h] = struct{}{}
+		out = append(out, h)
 	}
-	if len(out) == 0 {
-		out = []string{"localhost", "127.0.0.1"}
+	for _, h := range strings.Split(raw, ",") {
+		add(h)
 	}
+	add("localhost")
+	add("127.0.0.1")
 	return out
 }
 

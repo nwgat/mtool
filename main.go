@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -43,7 +44,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `mtool - portable mTLS append-only segmented file sync
 
 Usage:
-  mtool keygen [flags]              Generate Ed25519 X.509 CA and combined server/client PEMs
+  mtool keygen [flags] [hosts...]   Generate Ed25519 X.509 CA and combined server/client PEMs
   mtool serve  [flags] [dir]        Serve a directory over HTTPS with strict mTLS (default :21022)
   mtool sync   [flags] <host> [dir] Sync server -> local (never deletes local files)
 
@@ -56,12 +57,24 @@ func cmdKeygen(args []string) error {
 	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
 	var opts keygenOptions
 	fs.StringVar(&opts.outDir, "out", "./certs", "output directory for certs and keys")
-	fs.StringVar(&opts.hosts, "hosts", "localhost,127.0.0.1", "comma-separated DNS names and IPs for server cert SANs")
+	fs.StringVar(&opts.hosts, "hosts", "", "comma-separated DNS names and IPs for server cert SANs (also accepted as positional args)")
 	fs.IntVar(&opts.days, "days", 3650, "certificate validity in days")
 	fs.StringVar(&opts.clientName, "client-name", "client", "output base name and CN for client cert")
 	fs.BoolVar(&opts.clientOnly, "client-only", false, "sign a new client cert using existing ca.crt/ca.key in --out")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if opts.clientOnly {
+		if fs.NArg() > 0 && opts.clientName == "client" {
+			opts.clientName = fs.Arg(0)
+		}
+	} else {
+		var parts []string
+		if opts.hosts != "" {
+			parts = append(parts, opts.hosts)
+		}
+		parts = append(parts, fs.Args()...)
+		opts.hosts = strings.Join(parts, ",")
 	}
 	if err := runKeygen(opts); err != nil {
 		return err
