@@ -175,8 +175,43 @@ func runSync(ctx context.Context, opts syncOptions) error {
 		go listenEvents(ctx, client, opts.serverURL, notifyCh)
 	}
 
+	const initialRetry = 5 * time.Second
+	const maxRetry = 30 * time.Second
+	retryBackoff := initialRetry
+	var retryTimer *time.Timer
+	var retryCh <-chan time.Time
+	scheduleRetry := func(err error) {
+		log.Printf("sync error: %v (waiting to reconnect, retrying in %s)", err, retryBackoff)
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(retryBackoff)
+		} else {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer.Reset(retryBackoff)
+		}
+		retryCh = retryTimer.C
+		retryBackoff *= 2
+		if retryBackoff > maxRetry {
+			retryBackoff = maxRetry
+		}
+	}
+	clearRetry := func() {
+		retryBackoff = initialRetry
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+		retryCh = nil
+	}
+
 	if err := doOnce(true); err != nil {
-		return err
+		if opts.interval <= 0 {
+			return err
+		}
+		scheduleRetry(err)
 	}
 	if opts.interval <= 0 {
 		return nil
@@ -185,36 +220,36 @@ func runSync(ctx context.Context, opts syncOptions) error {
 	log.Printf("watching for push notifications (fallback poll every %s)", opts.interval)
 	ticker := time.NewTicker(opts.interval)
 	defer ticker.Stop()
-	var retryTimer *time.Timer
-	var retryCh <-chan time.Time
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
-			if retryTimer != nil {
-				retryTimer.Stop()
-			}
 			return ctx.Err()
 		case <-notifyCh:
 			log.Printf("push received: server reported new or updated files")
 			if err := doOnce(true); err != nil {
-				log.Printf("sync error: %v (retrying in 5s)", err)
-				if retryTimer == nil {
-					retryTimer = time.NewTimer(5 * time.Second)
-				} else {
-					retryTimer.Reset(5 * time.Second)
-				}
-				retryCh = retryTimer.C
+				scheduleRetry(err)
+			} else {
+				clearRetry()
 			}
 		case <-retryCh:
 			retryCh = nil
-			log.Printf("retrying sync after previous error")
+			log.Printf("retrying sync after disconnect")
 			if err := doOnce(true); err != nil {
-				log.Printf("sync retry error: %v", err)
+				scheduleRetry(err)
+			} else {
+				clearRetry()
 			}
 		case <-ticker.C:
 			log.Printf("scheduled poll starting")
 			if err := doOnce(false); err != nil {
-				log.Printf("sync error: %v", err)
+				scheduleRetry(err)
+			} else {
+				clearRetry()
 			}
 		}
 	}

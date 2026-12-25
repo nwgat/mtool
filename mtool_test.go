@@ -511,3 +511,44 @@ func TestInitialPushForExistingFiles(t *testing.T) {
 		t.Fatalf("timed out waiting for initial push event for existing folder files")
 	}
 }
+
+func TestSyncWaitsForServerToReconnect(t *testing.T) {
+	base := t.TempDir()
+	certsDir := filepath.Join(base, "certs")
+	cliDir := filepath.Join(base, "client")
+	if err := os.MkdirAll(cliDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := runKeygen(keygenOptions{
+		outDir:     certsDir,
+		hosts:      "localhost,127.0.0.1",
+		days:       30,
+		clientName: "client",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pick a closed local port so initial connection fails.
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := "https://" + srv.Listener.Addr().String()
+	srv.Listener.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+
+	err := runSync(ctx, syncOptions{
+		serverURL:   deadURL,
+		dir:         cliDir,
+		caPath:      filepath.Join(certsDir, "ca.crt"),
+		certPath:    filepath.Join(certsDir, "client.pem"),
+		workers:     2,
+		chunkMB:     1,
+		thresholdMB: 1,
+		onConflict:  "overwrite",
+		interval:    10 * time.Minute,
+		push:        true,
+	})
+	if err != context.DeadlineExceeded {
+		t.Fatalf("expected sync to keep waiting until context cancel, got: %v", err)
+	}
+}
