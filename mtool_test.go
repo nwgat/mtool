@@ -238,10 +238,10 @@ func TestSegmentedResume(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Pre-populate chunk 0 in .part and mark it done in .part.state.
+	// Pre-populate chunk 0 in .incomplete and mark it done in .incomplete.state.
 	dest := filepath.Join(cliDir, "resume.bin")
-	partPath := dest + ".part"
-	statePath := dest + ".part.state"
+	partPath := dest + ".incomplete"
+	statePath := dest + ".incomplete.state"
 	f, err := os.Create(partPath)
 	if err != nil {
 		t.Fatal(err)
@@ -296,7 +296,7 @@ func TestSegmentedResume(t *testing.T) {
 		t.Fatalf("resumed file mismatch")
 	}
 	if _, err := os.Stat(statePath); !os.IsNotExist(err) {
-		t.Fatalf("expected .part.state to be cleaned up")
+		t.Fatalf("expected .incomplete.state to be cleaned up")
 	}
 }
 

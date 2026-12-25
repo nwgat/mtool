@@ -3,7 +3,7 @@
 Portable, zero-dependency Go tool for **append-only** file syncing over HTTPS with **strict mTLS** (Ed25519 keys inside X.509 certificates) and **segmented resumable downloads**.
 
 - Files deleted on the server are **kept locally** (no delete pass).
-- Large files are fetched concurrently in HTTP `Range` segments across **multiple TCP connections** (HTTP/1.1 mode to avoid single-connection HTTP/2 bottlenecks) with resume via `.part.state`.
+- Large files are fetched concurrently in HTTP `Range` segments across **multiple TCP connections** (HTTP/1.1 mode to avoid single-connection HTTP/2 bottlenecks), written to `.incomplete` with resume via `.incomplete.state`.
 - Verified with SHA-256 and atomically renamed into place.
 
 ## Build (portable static binary)
