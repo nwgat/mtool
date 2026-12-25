@@ -264,15 +264,12 @@ func newServerHandlerWithCache(dir, cachePath string, watchInterval time.Duratio
 		}
 
 		// Provide a stable ETag based on file hash so segmented downloads can send If-Range.
-		sum, ok := mb.getCachedHash(rel, info.Size(), info.ModTime().UnixNano())
-		if !ok {
-			sum, err = hashFile(full)
-			if err != nil {
-				log.Printf("file hash error for %s (%s): %v", r.RemoteAddr, name, err)
-				http.Error(w, "hash failed: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-			mb.setCachedHash(rel, info.Size(), info.ModTime().UnixNano(), sum)
+		sum, computed, err := mb.getOrHashFile(rel, full, info.Size(), info.ModTime().UnixNano(), 0)
+		if err != nil {
+			http.Error(w, "hash failed: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if computed {
 			if err := mb.saveCache(); err != nil {
 				log.Printf("cache: failed to save %s: %v", mb.cachePath, err)
 			}

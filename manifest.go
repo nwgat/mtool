@@ -87,11 +87,21 @@ func isInternalFile(relSlash string) bool {
 		base == defaultSyncCachePath+".tmp"
 }
 
+type hashFlight struct {
+	size  int64
+	mtime int64
+	done  chan struct{}
+	hash  string
+	err   error
+}
+
 type manifestBuilder struct {
 	root      string
 	cachePath string
+	buildMu   sync.Mutex
 	mu        sync.Mutex
 	cache     map[string]hashCacheEntry
+	inflight  map[string]*hashFlight
 }
 
 func newManifestBuilder(root string) (*manifestBuilder, error) {
@@ -107,10 +117,14 @@ func newManifestBuilderWithCache(root, cachePath string) (*manifestBuilder, erro
 		root:      abs,
 		cachePath: cachePath,
 		cache:     loadHashCache(cachePath),
+		inflight:  make(map[string]*hashFlight),
 	}, nil
 }
 
 func (m *manifestBuilder) build() ([]FileEntry, string, error) {
+	m.buildMu.Lock()
+	defer m.buildMu.Unlock()
+
 	var entries []FileEntry
 	seen := make(map[string]struct{})
 	hashed := 0
@@ -147,16 +161,12 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 		seen[relSlash] = struct{}{}
 		count++
 
-		sum, ok := m.getCachedHash(relSlash, size, mtime)
-		if !ok {
+		sum, computed, err := m.getOrHashFile(relSlash, fullPath, size, mtime, count)
+		if err != nil {
+			return fmt.Errorf("hash %s: %w", relSlash, err)
+		}
+		if computed {
 			hashed++
-			log.Printf("hashing #%d: %s (%s)", count, path.Base(relSlash), formatBytes(size))
-			sum, err = hashFile(fullPath)
-			if err != nil {
-				log.Printf("hash error: %s: %v", path.Base(relSlash), err)
-				return fmt.Errorf("hash %s: %w", relSlash, err)
-			}
-			m.setCachedHash(relSlash, size, mtime, sum)
 		}
 
 		entries = append(entries, FileEntry{
@@ -199,6 +209,55 @@ func (m *manifestBuilder) getCachedHash(rel string, size, mtime int64) (string, 
 		return c.Hash, true
 	}
 	return "", false
+}
+
+// getOrHashFile returns the cached checksum for rel, or computes it once even
+// when multiple goroutines request the same file concurrently.
+func (m *manifestBuilder) getOrHashFile(rel, fullPath string, size, mtime int64, count int) (string, bool, error) {
+	for {
+		m.mu.Lock()
+		if c, ok := m.cache[rel]; ok && c.Size == size && c.Mtime == mtime {
+			m.mu.Unlock()
+			return c.Hash, false, nil
+		}
+		if f, ok := m.inflight[rel]; ok {
+			sameVersion := f.size == size && f.mtime == mtime
+			m.mu.Unlock()
+			<-f.done
+			if sameVersion {
+				return f.hash, false, f.err
+			}
+			continue
+		}
+		f := &hashFlight{
+			size:  size,
+			mtime: mtime,
+			done:  make(chan struct{}),
+		}
+		m.inflight[rel] = f
+		m.mu.Unlock()
+
+		if count > 0 {
+			log.Printf("hashing #%d: %s (%s)", count, path.Base(rel), formatBytes(size))
+		} else {
+			log.Printf("hashing: %s (%s)", path.Base(rel), formatBytes(size))
+		}
+		sum, err := hashFile(fullPath)
+		if err != nil {
+			log.Printf("hash error: %s: %v", path.Base(rel), err)
+		}
+
+		m.mu.Lock()
+		if err == nil {
+			m.cache[rel] = hashCacheEntry{Size: size, Mtime: mtime, Hash: sum}
+		}
+		f.hash = sum
+		f.err = err
+		delete(m.inflight, rel)
+		close(f.done)
+		m.mu.Unlock()
+		return sum, err == nil, err
+	}
 }
 
 func (m *manifestBuilder) setCachedHash(rel string, size, mtime int64, sum string) {

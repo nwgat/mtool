@@ -11,6 +11,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -616,3 +618,87 @@ func TestManifestCachePersistence(t *testing.T) {
 		t.Fatalf("expected deleted file to be pruned from disk cache")
 	}
 }
+
+func TestManifestConcurrentHashOnce(t *testing.T) {
+	srvDir := t.TempDir()
+	filePath := filepath.Join(srvDir, "big.bin")
+	if err := os.WriteFile(filePath, bytes.Repeat([]byte("abcd"), 256*1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mb, err := newManifestBuilder(srvDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 8
+	var computedCount atomic.Int32
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	hashes := make(chan string, workers)
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sum, computed, err := mb.getOrHashFile("big.bin", filePath, info.Size(), info.ModTime().UnixNano(), 1)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if computed {
+				computedCount.Add(1)
+			}
+			hashes <- sum
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	close(hashes)
+
+	for err := range errs {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := computedCount.Load(); got != 1 {
+		t.Fatalf("expected file to be hashed exactly once, got %d", got)
+	}
+	var first string
+	for h := range hashes {
+		if first == "" {
+			first = h
+		} else if h != first {
+			t.Fatalf("mismatched hashes: %q vs %q", first, h)
+		}
+	}
+
+	// Verify concurrent build() calls return consistent results.
+	etags := make(chan string, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, etag, err := mb.build()
+			if err != nil {
+				errs2 := err
+				t.Errorf("build error: %v", errs2)
+				return
+			}
+			etags <- etag
+		}()
+	}
+	wg.Wait()
+	close(etags)
+	var firstETag string
+	for etag := range etags {
+		if firstETag == "" {
+			firstETag = etag
+		} else if etag != firstETag {
+			t.Fatalf("mismatched etags: %q vs %q", firstETag, etag)
+		}
+	}
+}
+
