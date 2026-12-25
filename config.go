@@ -19,16 +19,17 @@ type appConfig struct {
 }
 
 type serveConfig struct {
-	Dir           string `json:"dir"`
-	Addr          string `json:"addr"`
-	CA            string `json:"ca"`
-	Cert          string `json:"cert"`
-	Key           string `json:"key"`
-	Push          *bool  `json:"push"`
-	WatchInterval string `json:"watch_interval"`
-	Daemon        *bool  `json:"daemon"`
-	Log           string `json:"log"`
-	Cache         string `json:"cache"`
+	Dir           string            `json:"dir"`
+	Dirs          map[string]string `json:"dirs,omitempty"`
+	Addr          string            `json:"addr"`
+	CA            string            `json:"ca"`
+	Cert          string            `json:"cert"`
+	Key           string            `json:"key"`
+	Push          *bool             `json:"push"`
+	WatchInterval string            `json:"watch_interval"`
+	Daemon        *bool             `json:"daemon"`
+	Log           string            `json:"log"`
+	Cache         string            `json:"cache"`
 }
 
 type syncConfig struct {

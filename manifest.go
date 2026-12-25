@@ -104,8 +104,169 @@ type pendingFile struct {
 	mtime    int64
 }
 
+// serveRoot maps an optional single-segment virtual mount name to an absolute local directory.
+type serveRoot struct {
+	name string // empty for single unprefixed root
+	path string // absolute path on disk
+}
+
+func validateMountName(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid mount name %q", name)
+	}
+	if strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		return fmt.Errorf("invalid mount name %q: must be a single path segment", name)
+	}
+	return nil
+}
+
+// parseServeDirSpecs parses repeatable --dir values.
+// A single bare path keeps an empty prefix for backwards compatibility.
+// Multiple bare paths derive their prefix from the directory base name.
+// Explicit name=/path specs always mount under name/.
+func parseServeDirSpecs(specs []string) ([]serveRoot, error) {
+	if len(specs) == 0 {
+		return nil, fmt.Errorf("at least one directory is required")
+	}
+	roots := make([]serveRoot, 0, len(specs))
+	seen := make(map[string]struct{}, len(specs))
+	for _, spec := range specs {
+		name, rawPath, hasName := strings.Cut(spec, "=")
+		if !hasName {
+			name = ""
+			rawPath = spec
+		}
+		rawPath = strings.TrimSpace(rawPath)
+		if rawPath == "" {
+			return nil, fmt.Errorf("invalid --dir %q: empty path", spec)
+		}
+		abs, err := filepath.Abs(rawPath)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --dir %q: %w", spec, err)
+		}
+		if hasName {
+			name = strings.TrimSpace(name)
+			if err := validateMountName(name); err != nil {
+				return nil, fmt.Errorf("invalid --dir %q: %w", spec, err)
+			}
+		} else if len(specs) > 1 {
+			name = filepath.Base(abs)
+			if err := validateMountName(name); err != nil {
+				return nil, fmt.Errorf("cannot derive mount name from %q (use name=/path): %w", spec, err)
+			}
+		}
+		if _, dup := seen[name]; dup {
+			return nil, fmt.Errorf("duplicate mount name %q (use explicit name=/path)", name)
+		}
+		seen[name] = struct{}{}
+		roots = append(roots, serveRoot{name: name, path: abs})
+	}
+	return roots, nil
+}
+
+func parseServeDirsMap(m map[string]string) ([]serveRoot, error) {
+	if len(m) == 0 {
+		return nil, fmt.Errorf("at least one directory is required")
+	}
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	roots := make([]serveRoot, 0, len(names))
+	for _, name := range names {
+		if err := validateMountName(name); err != nil {
+			return nil, fmt.Errorf("config serve.dirs: %w", err)
+		}
+		rawPath := strings.TrimSpace(m[name])
+		if rawPath == "" {
+			return nil, fmt.Errorf("config serve.dirs[%q]: empty path", name)
+		}
+		abs, err := filepath.Abs(rawPath)
+		if err != nil {
+			return nil, fmt.Errorf("config serve.dirs[%q]: %w", name, err)
+		}
+		roots = append(roots, serveRoot{name: name, path: abs})
+	}
+	return roots, nil
+}
+
+func formatServeRoots(roots []serveRoot) string {
+	parts := make([]string, 0, len(roots))
+	for _, r := range roots {
+		if r.name == "" {
+			parts = append(parts, r.path)
+		} else {
+			parts = append(parts, r.name+"="+r.path)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func resolveServePath(roots []serveRoot, relSlash string) (string, error) {
+	if len(roots) == 1 && roots[0].name == "" {
+		return resolveSafePath(roots[0].path, relSlash)
+	}
+	if relSlash == "" || strings.HasPrefix(relSlash, "/") || strings.Contains(relSlash, "\\") || strings.ContainsRune(relSlash, 0) {
+		return "", fmt.Errorf("invalid relative path: %q", relSlash)
+	}
+	cleaned := path.Clean(relSlash)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("path escapes root: %q", relSlash)
+	}
+	mount, subRel, ok := strings.Cut(cleaned, "/")
+	if !ok {
+		return "", os.ErrNotExist
+	}
+	for _, r := range roots {
+		if r.name == mount {
+			return resolveSafePath(r.path, subRel)
+		}
+	}
+	return "", os.ErrNotExist
+}
+
+func walkRoots(roots []serveRoot, fn func(relSlash, fullPath string, info fs.FileInfo) error) error {
+	for _, root := range roots {
+		err := filepath.WalkDir(root.path, func(fullPath string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			// Skip symlinks and non-regular files to stay strictly inside root.
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return nil
+			}
+			relOS, err := filepath.Rel(root.path, fullPath)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(relOS)
+			if isInternalFile(relSlash) {
+				return nil
+			}
+			if root.name != "" {
+				relSlash = root.name + "/" + relSlash
+			}
+			return fn(relSlash, fullPath, info)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type manifestBuilder struct {
 	root      string
+	roots     []serveRoot
 	cachePath string
 	buildMu   sync.Mutex
 	mu        sync.Mutex
@@ -124,8 +285,16 @@ func newManifestBuilderWithCache(root, cachePath string) (*manifestBuilder, erro
 	if err != nil {
 		return nil, err
 	}
+	return newManifestBuilderForRoots([]serveRoot{{path: abs}}, cachePath)
+}
+
+func newManifestBuilderForRoots(roots []serveRoot, cachePath string) (*manifestBuilder, error) {
+	if len(roots) == 0 {
+		return nil, fmt.Errorf("at least one directory is required")
+	}
 	return &manifestBuilder{
-		root:      abs,
+		root:      roots[0].path,
+		roots:     roots,
 		cachePath: cachePath,
 		cache:     loadHashCache(cachePath),
 		inflight:  make(map[string]*hashFlight),
@@ -141,32 +310,7 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 	hashed := 0
 	count := 0
 
-	err := filepath.WalkDir(m.root, func(fullPath string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			log.Printf("walk error: %s: %v", filepath.Base(fullPath), walkErr)
-			return walkErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		// Skip symlinks and non-regular files to stay strictly inside root.
-		info, err := d.Info()
-		if err != nil {
-			log.Printf("stat error: %s: %v", filepath.Base(fullPath), err)
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		relOS, err := filepath.Rel(m.root, fullPath)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(relOS)
-		if isInternalFile(relSlash) {
-			return nil
-		}
-
+	err := walkRoots(m.roots, func(relSlash, fullPath string, info fs.FileInfo) error {
 		size := info.Size()
 		mtime := info.ModTime().UnixNano()
 		seen[relSlash] = struct{}{}
@@ -212,7 +356,7 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 	return entries, etag, nil
 }
 
-// buildFast scans the directory and returns the manifest immediately using only
+// buildFast scans the served director(ies) and returns the manifest immediately using only
 // cached hashes. Any uncached files are returned in pending so they can be hashed
 // in the background without blocking client downloads.
 func (m *manifestBuilder) buildFast() ([]FileEntry, string, []pendingFile, error) {
@@ -223,31 +367,7 @@ func (m *manifestBuilder) buildFast() ([]FileEntry, string, []pendingFile, error
 	var pending []pendingFile
 	seen := make(map[string]struct{})
 
-	err := filepath.WalkDir(m.root, func(fullPath string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			log.Printf("walk error: %s: %v", filepath.Base(fullPath), walkErr)
-			return walkErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			log.Printf("stat error: %s: %v", filepath.Base(fullPath), err)
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		relOS, err := filepath.Rel(m.root, fullPath)
-		if err != nil {
-			return err
-		}
-		relSlash := filepath.ToSlash(relOS)
-		if isInternalFile(relSlash) {
-			return nil
-		}
-
+	err := walkRoots(m.roots, func(relSlash, fullPath string, info fs.FileInfo) error {
 		size := info.Size()
 		mtime := info.ModTime().UnixNano()
 		seen[relSlash] = struct{}{}

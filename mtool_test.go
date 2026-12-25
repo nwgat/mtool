@@ -829,3 +829,175 @@ func TestMtoolDirDefaultsAndInternalFilter(t *testing.T) {
 		t.Fatalf("expected normal file not to be treated as internal")
 	}
 }
+
+func TestParseServeDirs(t *testing.T) {
+	base := t.TempDir()
+	dirA := filepath.Join(base, "anime")
+	dirB := filepath.Join(base, "movies")
+	dupB := filepath.Join(base, "other", "anime")
+
+	// Single bare path stays unprefixed for backwards compatibility.
+	roots, err := parseServeDirSpecs([]string{dirA})
+	if err != nil {
+		t.Fatalf("parse single bare dir failed: %v", err)
+	}
+	if len(roots) != 1 || roots[0].name != "" || roots[0].path != dirA {
+		t.Fatalf("unexpected single root: %+v", roots)
+	}
+
+	// Explicit name=/path keeps prefix even for a single dir.
+	roots, err = parseServeDirSpecs([]string{"media=" + dirA})
+	if err != nil {
+		t.Fatalf("parse single named dir failed: %v", err)
+	}
+	if len(roots) != 1 || roots[0].name != "media" || roots[0].path != dirA {
+		t.Fatalf("unexpected single named root: %+v", roots)
+	}
+
+	// Multiple bare paths derive mount names from base directory names.
+	roots, err = parseServeDirSpecs([]string{dirA, dirB})
+	if err != nil {
+		t.Fatalf("parse multiple bare dirs failed: %v", err)
+	}
+	if len(roots) != 2 || roots[0].name != "anime" || roots[1].name != "movies" {
+		t.Fatalf("unexpected multiple bare roots: %+v", roots)
+	}
+
+	// Duplicate base names without explicit names must fail.
+	if _, err := parseServeDirSpecs([]string{dirA, dupB}); err == nil {
+		t.Fatalf("expected duplicate derived mount name to fail")
+	}
+
+	// Duplicate explicit mount names must fail.
+	if _, err := parseServeDirSpecs([]string{"x=" + dirA, "x=" + dirB}); err == nil {
+		t.Fatalf("expected duplicate explicit mount name to fail")
+	}
+
+	// Invalid mount names and empty paths must fail.
+	for _, spec := range []string{"=" + dirA, "../x=" + dirA, "a/b=" + dirA, "ok="} {
+		if _, err := parseServeDirSpecs([]string{spec}); err == nil {
+			t.Fatalf("expected invalid spec %q to fail", spec)
+		}
+	}
+
+	// Map parsing produces sorted roots.
+	roots, err = parseServeDirsMap(map[string]string{"movies": dirB, "anime": dirA})
+	if err != nil {
+		t.Fatalf("parseServeDirsMap failed: %v", err)
+	}
+	if len(roots) != 2 || roots[0].name != "anime" || roots[1].name != "movies" {
+		t.Fatalf("unexpected map roots: %+v", roots)
+	}
+}
+
+func TestLoadConfigServeDirs(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	raw := `{
+  "serve": {
+    "dirs": {
+      "anime": "/data/anime",
+      "movies": "/data/movies"
+    }
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(cfgPath, true)
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	if len(cfg.Serve.Dirs) != 2 || cfg.Serve.Dirs["anime"] != "/data/anime" || cfg.Serve.Dirs["movies"] != "/data/movies" {
+		t.Fatalf("unexpected serve.dirs: %+v", cfg.Serve.Dirs)
+	}
+}
+
+func TestMultiDirServeAndSync(t *testing.T) {
+	base := t.TempDir()
+	certsDir := filepath.Join(base, "certs")
+	dirA := filepath.Join(base, "dirA")
+	dirB := filepath.Join(base, "dirB")
+	cliDir := filepath.Join(base, "client")
+	for _, d := range []string{certsDir, filepath.Join(dirA, "sub"), dirB, cliDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dataA := []byte("hello from alpha mount")
+	dataB := []byte("hello from beta mount")
+	if err := os.WriteFile(filepath.Join(dirA, "sub", "a.txt"), dataA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "b.txt"), dataB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runKeygen(keygenOptions{outDir: certsDir, hosts: "127.0.0.1,localhost", days: 1, clientName: "client"}); err != nil {
+		t.Fatalf("runKeygen failed: %v", err)
+	}
+	srvTLS, err := newServerTLSConfig(filepath.Join(certsDir, "ca.crt"), filepath.Join(certsDir, "server.pem"), "")
+	if err != nil {
+		t.Fatalf("newServerTLSConfig failed: %v", err)
+	}
+	roots := []serveRoot{
+		{name: "alpha", path: dirA},
+		{name: "beta", path: dirB},
+	}
+	handler, err := newServerHandlerForRoots(roots, "", 0, nil)
+	if err != nil {
+		t.Fatalf("newServerHandlerForRoots failed: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = srvTLS
+	srv.StartTLS()
+	defer srv.Close()
+
+	// Verify resolveServePath rejects traversal and unknown mounts.
+	if _, err := resolveServePath(roots, "alpha/../../etc/passwd"); err == nil {
+		t.Fatalf("expected traversal path to be rejected")
+	}
+	if _, err := resolveServePath(roots, "unknown/file.txt"); !os.IsNotExist(err) {
+		t.Fatalf("expected ErrNotExist for unknown mount, got %v", err)
+	}
+
+	cliTLS, err := newClientTLSConfig(filepath.Join(certsDir, "ca.crt"), filepath.Join(certsDir, "client.pem"), "")
+	if err != nil {
+		t.Fatalf("newClientTLSConfig failed: %v", err)
+	}
+	client := newSyncHTTPClient(cliTLS, 4)
+
+	// Unknown mount over HTTP should return 404.
+	resp, err := client.Get(srv.URL + "/files/unknown/file.txt")
+	if err != nil {
+		t.Fatalf("GET unknown mount failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown mount, got %d", resp.StatusCode)
+	}
+
+	// Sync should mirror both virtual mounts under cliDir.
+	opts := syncOptions{
+		serverURL:   srv.URL,
+		dir:         cliDir,
+		workers:     4,
+		chunkMB:     1,
+		thresholdMB: 1,
+		onConflict:  "overwrite",
+	}
+	stats, _, err := syncOnce(context.Background(), client, opts, "", nil)
+	if err != nil {
+		t.Fatalf("syncOnce failed: %v", err)
+	}
+	if stats.Downloaded != 2 {
+		t.Fatalf("expected 2 downloaded files, got %+v", stats)
+	}
+	gotA, err := os.ReadFile(filepath.Join(cliDir, "alpha", "sub", "a.txt"))
+	if err != nil || !bytes.Equal(gotA, dataA) {
+		t.Fatalf("alpha file mismatch: err=%v got=%q", err, gotA)
+	}
+	gotB, err := os.ReadFile(filepath.Join(cliDir, "beta", "b.txt"))
+	if err != nil || !bytes.Equal(gotB, dataB) {
+		t.Fatalf("beta file mismatch: err=%v got=%q", err, gotB)
+	}
+}
