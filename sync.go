@@ -325,7 +325,7 @@ func downloadDirect(ctx context.Context, client *http.Client, serverURL string, 
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return err
 	}
-	partPath := dest + ".part"
+	partPath := dest + ".incomplete"
 	f, err := os.Create(partPath)
 	if err != nil {
 		return err
@@ -380,8 +380,8 @@ func downloadSegmented(
 		return false, err
 	}
 
-	partPath := dest + ".part"
-	statePath := dest + ".part.state"
+	partPath := dest + ".incomplete"
+	statePath := dest + ".incomplete.state"
 
 	numChunks := int((entry.Size + chunkSize - 1) / chunkSize)
 	if numChunks < 1 {

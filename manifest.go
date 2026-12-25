@@ -70,7 +70,7 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 		}
 		relSlash := filepath.ToSlash(relOS)
 		// Skip internal temp files if root happens to be shared.
-		if strings.HasSuffix(relSlash, ".part") || strings.HasSuffix(relSlash, ".part.state") {
+		if strings.HasSuffix(relSlash, ".incomplete") || strings.HasSuffix(relSlash, ".incomplete.state") {
 			return nil
 		}
 
