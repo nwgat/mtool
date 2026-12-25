@@ -687,14 +687,12 @@ func downloadSegmented(
 		return resumed, err
 	}
 
-	var doneChunks atomic.Int64
 	var downloadedBytes atomic.Int64
 	jobs := make(chan int, numChunks)
 	for i := range numChunks {
 		if !state.Done[i] {
 			jobs <- i
 		} else {
-			doneChunks.Add(1)
 			start := int64(i) * chunkSize
 			end := start + chunkSize - 1
 			if end >= entry.Size {
@@ -708,11 +706,11 @@ func downloadSegmented(
 	startTime := time.Now()
 	name := path.Base(entry.Path)
 	if resumed {
-		log.Printf("resume: %s (%s, %d/%d chunks already complete, %d workers)",
-			name, formatBytes(entry.Size), doneChunks.Load(), numChunks, workers)
+		log.Printf("resume: %s (%s, %s done, %d workers)",
+			name, formatBytes(entry.Size), formatBytes(downloadedBytes.Load()), workers)
 	} else {
-		log.Printf("download: %s (%s, segmented: %d chunks x %s, %d workers)",
-			name, formatBytes(entry.Size), numChunks, formatBytes(chunkSize), workers)
+		log.Printf("download: %s (%s, %d workers)",
+			name, formatBytes(entry.Size), workers)
 	}
 
 	if len(jobs) > 0 {
@@ -723,11 +721,21 @@ func downloadSegmented(
 		progressDone := make(chan struct{})
 		go func() {
 			defer close(progressDone)
-			ticker := time.NewTicker(2 * time.Second)
+			inPlace := !isDaemonChild()
+			interval := 2 * time.Second
+			if inPlace {
+				interval = 500 * time.Millisecond
+			}
+			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
+			lastLen := 0
+			name := path.Base(entry.Path)
 			for {
 				select {
 				case <-dlCtx.Done():
+					if inPlace && lastLen > 0 {
+						fmt.Fprintf(os.Stderr, "\r%s\r", strings.Repeat(" ", lastLen))
+					}
 					return
 				case <-ticker.C:
 					cur := downloadedBytes.Load()
@@ -735,9 +743,21 @@ func downloadSegmented(
 					if entry.Size > 0 {
 						pct = float64(cur) * 100 / float64(entry.Size)
 					}
-					log.Printf("progress: %s  %s / %s (%.1f%%)  %s  chunks %d/%d",
+					line := fmt.Sprintf("progress: %s  %s / %s (%.1f%%)  %s",
 						name, formatBytes(cur), formatBytes(entry.Size), pct,
-						formatSpeed(cur-startBytes, time.Since(startTime)), doneChunks.Load(), numChunks)
+						formatSpeed(cur-startBytes, time.Since(startTime)))
+					if inPlace {
+						pad := ""
+						if len(line) < lastLen {
+							pad = strings.Repeat(" ", lastLen-len(line))
+						}
+						fmt.Fprintf(os.Stderr, "\r%s%s", line, pad)
+						if len(line) > lastLen {
+							lastLen = len(line)
+						}
+					} else {
+						log.Print(line)
+					}
 				}
 			}
 		}()
@@ -776,7 +796,6 @@ func downloadSegmented(
 					state.Done[idx] = true
 					_ = savePartState(statePath, state)
 					stateMu.Unlock()
-					doneChunks.Add(1)
 				}
 			}()
 		}
