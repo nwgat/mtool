@@ -1463,3 +1463,19 @@ func TestPushOnlySyncCatchesUpAndPushesWithoutPolling(t *testing.T) {
 		t.Fatalf("expected context.Canceled on shutdown, got %v", err)
 	}
 }
+
+func TestServerErrorLogHidesNonTLSHandshake(t *testing.T) {
+	var buf bytes.Buffer
+	errLog := newServerErrorLog(&buf)
+
+	errLog.Printf("http: TLS handshake error from 141.136.213.179:40575: tls: first record does not look like a TLS handshake")
+	if buf.Len() != 0 {
+		t.Fatalf("expected non-TLS handshake error to be hidden, got: %q", buf.String())
+	}
+
+	other := "http: TLS handshake error from 10.0.0.1:12345: tls: client didn't provide a certificate"
+	errLog.Print(other)
+	if !strings.Contains(buf.String(), other) {
+		t.Fatalf("expected other TLS handshake error to be logged, got: %q", buf.String())
+	}
+}

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -319,6 +321,26 @@ func newServerHandlerForRoots(roots []serveRoot, cachePath string, watchInterval
 	}), nil
 }
 
+var (
+	tlsHandshakeErrPrefix = []byte("http: TLS handshake error")
+	tlsFirstRecordNotTLS  = []byte("tls: first record does not look like a TLS handshake")
+)
+
+type tlsHandshakeNoiseFilter struct {
+	w io.Writer
+}
+
+func (f tlsHandshakeNoiseFilter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, tlsHandshakeErrPrefix) && bytes.Contains(p, tlsFirstRecordNotTLS) {
+		return len(p), nil
+	}
+	return f.w.Write(p)
+}
+
+func newServerErrorLog(w io.Writer) *log.Logger {
+	return log.New(tlsHandshakeNoiseFilter{w: w}, log.Prefix(), log.Flags())
+}
+
 func runServe(opts serveOptions) error {
 	tlsCfg, err := newServerTLSConfig(opts.caPath, opts.certPath, opts.keyPath)
 	if err != nil {
@@ -353,6 +375,7 @@ func runServe(opts serveOptions) error {
 		Handler:           handler,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 15 * time.Second,
+		ErrorLog:          newServerErrorLog(log.Writer()),
 	}
 
 	if srv.TLSConfig == nil {
