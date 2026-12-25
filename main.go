@@ -152,7 +152,7 @@ func cmdServe(args []string) error {
 	fs.StringVar(&opts.certPath, "cert", opts.certPath, "server TLS cert (combined cert+key PEM, or cert file if --key is set)")
 	fs.StringVar(&opts.keyPath, "key", opts.keyPath, "optional separate server TLS private key")
 	fs.BoolVar(&opts.push, "push", opts.push, "enable SSE push notifications for new/changed files")
-	fs.StringVar(&watchStr, "watch-interval", watchStr, "directory watch interval for push notifications")
+	fs.StringVar(&watchStr, "watch-interval", watchStr, "polling fallback interval when fanotify is unavailable (0 disables watching)")
 	fs.StringVar(&opts.cachePath, "cache", opts.cachePath, "path to checksum cache file (empty disables)")
 	fs.BoolVar(&daemon, "d", daemon, "run in the background (daemonize)")
 	fs.StringVar(&logPath, "log", logPath, "log file path when running with -d")

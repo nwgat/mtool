@@ -93,11 +93,24 @@ func hasNewOrChanged(prev, cur map[string]fileMeta) bool {
 	return false
 }
 
+var errWatchUnsupported = errors.New("fanotify not supported on this platform")
+
 func watchDir(root string, interval time.Duration, hub *eventHub, stop <-chan struct{}) {
 	watchRoots([]serveRoot{{path: root}}, interval, hub, stop)
 }
 
 func watchRoots(roots []serveRoot, interval time.Duration, hub *eventHub, stop <-chan struct{}) {
+	if err := watchRootsFanotify(roots, hub, stop); err != nil {
+		if errors.Is(err, errWatchUnsupported) {
+			log.Printf("watch: using polling every %s", interval)
+		} else {
+			log.Printf("watch: fanotify unavailable (%v), falling back to polling every %s", err, interval)
+		}
+		watchRootsPolling(roots, interval, hub, stop)
+	}
+}
+
+func watchRootsPolling(roots []serveRoot, interval time.Duration, hub *eventHub, stop <-chan struct{}) {
 	prev, err := snapshotRoots(roots)
 	if err != nil {
 		log.Printf("watch initial snapshot error: %v", err)
