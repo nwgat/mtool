@@ -191,6 +191,15 @@ func newServerHandlerWithWatch(dir string, watchInterval time.Duration, stop <-c
 		_, _ = fmt.Fprint(w, ": connected\n\n")
 		flusher.Flush()
 
+		// Notify newly connected clients if files already exist in the served folder.
+		if snap, err := snapshotDir(mb.root); err == nil && len(snap) > 0 {
+			log.Printf("push client %s: %d existing file(s) in folder, sending initial update", r.RemoteAddr, len(snap))
+			if _, err := fmt.Fprintf(w, "event: update\ndata: %d\n\n", time.Now().Unix()); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+
 		ping := time.NewTicker(30 * time.Second)
 		defer ping.Stop()
 

@@ -477,3 +477,37 @@ func TestLoadConfig(t *testing.T) {
 		t.Fatalf("unexpected sync config: %+v", cfg.Sync)
 	}
 }
+
+func TestInitialPushForExistingFiles(t *testing.T) {
+	certsDir, srvDir, _, srv := setupTestEnv(t)
+
+	// Place a file in the server folder before the client connects.
+	if err := os.WriteFile(filepath.Join(srvDir, "existing.txt"), []byte("already here"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tlsCfg, err := newClientTLSConfig(
+		filepath.Join(certsDir, "ca.crt"),
+		filepath.Join(certsDir, "client.pem"),
+		"",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newSyncHTTPClient(tlsCfg, 4)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	notifyCh := make(chan struct{}, 1)
+	go func() {
+		_, _ = readEventStream(ctx, client, srv.URL+"/events", notifyCh)
+	}()
+
+	select {
+	case <-notifyCh:
+		// Success: server sent initial event: update for existing file(s).
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for initial push event for existing folder files")
+	}
+}
