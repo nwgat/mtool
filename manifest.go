@@ -118,7 +118,7 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 
 	err := filepath.WalkDir(m.root, func(fullPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			log.Printf("manifest walk error at %s: %v", fullPath, walkErr)
+			log.Printf("walk error: %s: %v", filepath.Base(fullPath), walkErr)
 			return walkErr
 		}
 		if d.IsDir() {
@@ -127,7 +127,7 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 		// Skip symlinks and non-regular files to stay strictly inside root.
 		info, err := d.Info()
 		if err != nil {
-			log.Printf("manifest stat error at %s: %v", fullPath, err)
+			log.Printf("stat error: %s: %v", filepath.Base(fullPath), err)
 			return err
 		}
 		if !info.Mode().IsRegular() {
@@ -150,10 +150,10 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 		sum, ok := m.getCachedHash(relSlash, size, mtime)
 		if !ok {
 			hashed++
-			log.Printf("manifest: hashing file #%d: %s (%s)", count, relSlash, formatBytes(size))
+			log.Printf("hashing #%d: %s (%s)", count, path.Base(relSlash), formatBytes(size))
 			sum, err = hashFile(fullPath)
 			if err != nil {
-				log.Printf("manifest: hash error for %s: %v", relSlash, err)
+				log.Printf("hash error: %s: %v", path.Base(relSlash), err)
 				return fmt.Errorf("hash %s: %w", relSlash, err)
 			}
 			m.setCachedHash(relSlash, size, mtime, sum)
@@ -173,9 +173,9 @@ func (m *manifestBuilder) build() ([]FileEntry, string, error) {
 	pruned := m.pruneCache(seen)
 	if hashed > 0 || pruned > 0 {
 		if err := m.saveCache(); err != nil {
-			log.Printf("cache: failed to save %s: %v", m.cachePath, err)
+			log.Printf("cache: failed to save %s: %v", filepath.Base(m.cachePath), err)
 		} else if hashed > 0 {
-			log.Printf("manifest: finished hashing %d file(s) (%d total, cached to %s)", hashed, len(entries), m.cachePath)
+			log.Printf("finished hashing %d file(s) (%d total, cached to %s)", hashed, len(entries), filepath.Base(m.cachePath))
 		}
 	}
 

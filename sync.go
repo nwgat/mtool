@@ -373,7 +373,7 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 			cacheDirty = true
 		}
 		if action == "skip" {
-			log.Printf("skip: %s (%s, up to date)", entry.Path, formatBytes(entry.Size))
+			log.Printf("skip: %s (%s, up to date)", path.Base(entry.Path), formatBytes(entry.Size))
 			stats.Skipped++
 			continue
 		}
@@ -603,7 +603,7 @@ func downloadDirect(ctx context.Context, client *http.Client, serverURL string, 
 		return err
 	}
 	startTime := time.Now()
-	log.Printf("download: %s (%s)", entry.Path, formatBytes(entry.Size))
+	log.Printf("download: %s (%s)", path.Base(entry.Path), formatBytes(entry.Size))
 
 	partPath := dest + ".incomplete"
 	f, err := os.Create(partPath)
@@ -648,7 +648,7 @@ func downloadDirect(ctx context.Context, client *http.Client, serverURL string, 
 		return err
 	}
 	elapsed := time.Since(startTime)
-	log.Printf("done: %s (%s) in %s (%s)", entry.Path, formatBytes(entry.Size), elapsed.Round(10*time.Millisecond), formatSpeed(entry.Size, elapsed))
+	log.Printf("done: %s (%s) in %s (%s)", path.Base(entry.Path), formatBytes(entry.Size), elapsed.Round(10*time.Millisecond), formatSpeed(entry.Size, elapsed))
 	return nil
 }
 
@@ -706,12 +706,13 @@ func downloadSegmented(
 	close(jobs)
 
 	startTime := time.Now()
+	name := path.Base(entry.Path)
 	if resumed {
 		log.Printf("resume: %s (%s, %d/%d chunks already complete, %d workers)",
-			entry.Path, formatBytes(entry.Size), doneChunks.Load(), numChunks, workers)
+			name, formatBytes(entry.Size), doneChunks.Load(), numChunks, workers)
 	} else {
 		log.Printf("download: %s (%s, segmented: %d chunks x %s, %d workers)",
-			entry.Path, formatBytes(entry.Size), numChunks, formatBytes(chunkSize), workers)
+			name, formatBytes(entry.Size), numChunks, formatBytes(chunkSize), workers)
 	}
 
 	if len(jobs) > 0 {
@@ -735,7 +736,7 @@ func downloadSegmented(
 						pct = float64(cur) * 100 / float64(entry.Size)
 					}
 					log.Printf("progress: %s  %s / %s (%.1f%%)  %s  chunks %d/%d",
-						entry.Path, formatBytes(cur), formatBytes(entry.Size), pct,
+						name, formatBytes(cur), formatBytes(entry.Size), pct,
 						formatSpeed(cur-startBytes, time.Since(startTime)), doneChunks.Load(), numChunks)
 				}
 			}
@@ -808,7 +809,7 @@ func downloadSegmented(
 	}
 	_ = os.Remove(statePath)
 	elapsed := time.Since(startTime)
-	log.Printf("done: %s (%s) in %s (%s)", entry.Path, formatBytes(entry.Size), elapsed.Round(10*time.Millisecond), formatSpeed(entry.Size, elapsed))
+	log.Printf("done: %s (%s) in %s (%s)", name, formatBytes(entry.Size), elapsed.Round(10*time.Millisecond), formatSpeed(entry.Size, elapsed))
 	return resumed, nil
 }
 
