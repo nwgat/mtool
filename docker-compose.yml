@@ -1,0 +1,58 @@
+services:
+  serve:
+    build: .
+    image: mtool:local
+    container_name: mtool-serve
+    restart: unless-stopped
+    ports:
+      - "21022:21022"
+    volumes:
+      - ./certs:/certs:ro
+      - ./data/export:/data/export:ro
+      - mtool-serve-state:/state
+    command:
+      - serve
+      - --dir=/data/export
+      - --addr=:21022
+      - --ca=/certs/ca.crt
+      - --cert=/certs/server.pem
+      - --cache=/state/mtool-cache.json
+
+  # Optional: sync client (run with: docker compose --profile sync up -d)
+  # Set MTOOL_SERVER to a remote host/IP to sync from an external server.
+  sync:
+    build: .
+    image: mtool:local
+    container_name: mtool-sync
+    restart: unless-stopped
+    profiles: ["sync"]
+    volumes:
+      - ./certs:/certs:ro
+      - ./data/local:/data/local
+      - mtool-sync-state:/state
+    command:
+      - sync
+      - --url=${MTOOL_SERVER:-serve}
+      - --dir=/data/local
+      - --ca=/certs/ca.crt
+      - --cert=/certs/client.pem
+      - --cache=/state/mtool-sync-cache.json
+      - --interval=60m
+
+  # One-shot certificate generator:
+  #   MTOOL_HOSTS="backup.example.com,10.0.0.5,localhost,127.0.0.1,serve" \
+  #     docker compose --profile keygen run --rm keygen
+  keygen:
+    build: .
+    image: mtool:local
+    profiles: ["keygen"]
+    volumes:
+      - ./certs:/certs
+    command:
+      - keygen
+      - --out=/certs
+      - --hosts=${MTOOL_HOSTS:-localhost,127.0.0.1,serve}
+
+volumes:
+  mtool-serve-state:
+  mtool-sync-state:
