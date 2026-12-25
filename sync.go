@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -56,6 +57,7 @@ type syncOptions struct {
 	thresholdMB int
 	onConflict  string // overwrite | skip | version
 	interval    time.Duration
+	push        bool
 }
 
 type syncStats struct {
@@ -136,6 +138,13 @@ func runSync(ctx context.Context, opts syncOptions) error {
 		return nil
 	}
 
+	// Start push event listener before initial sync so changes arriving mid-sync aren't missed.
+	var notifyCh chan struct{}
+	if opts.push && opts.interval > 0 {
+		notifyCh = make(chan struct{}, 1)
+		go listenEvents(ctx, client, opts.serverURL, notifyCh)
+	}
+
 	if err := doOnce(); err != nil {
 		return err
 	}
@@ -149,12 +158,73 @@ func runSync(ctx context.Context, opts syncOptions) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-notifyCh:
+			if err := doOnce(); err != nil {
+				log.Printf("sync error: %v", err)
+			}
 		case <-ticker.C:
 			if err := doOnce(); err != nil {
 				log.Printf("sync error: %v", err)
 			}
 		}
 	}
+}
+
+func listenEvents(ctx context.Context, client *http.Client, serverURL string, notifyCh chan<- struct{}) {
+	eventsURL := strings.TrimRight(serverURL, "/") + "/events"
+	backoff := 2 * time.Second
+	const maxBackoff = 30 * time.Second
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		err := readEventStream(ctx, client, eventsURL, notifyCh)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			log.Printf("push stream disconnected: %v (retrying in %s)", err, backoff)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+func readEventStream(ctx context.Context, client *http.Client, eventsURL string, notifyCh chan<- struct{}) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, eventsURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("events HTTP %d", resp.StatusCode)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "event: update" {
+			select {
+			case notifyCh <- struct{}{}:
+			default:
+			}
+		}
+	}
+	return scanner.Err()
 }
 
 func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevETag string) (syncStats, string, error) {
