@@ -103,12 +103,17 @@ func watchDir(root string, interval time.Duration, hub *eventHub, stop <-chan st
 
 func watchRoots(roots []serveRoot, interval time.Duration, hub *eventHub, stop <-chan struct{}) {
 	if err := watchRootsFanotify(roots, hub, stop); err != nil {
-		if errors.Is(err, errWatchUnsupported) {
-			log.Printf("watch: using polling every %s", interval)
-		} else {
-			log.Printf("watch: fanotify unavailable (%v), falling back to polling every %s", err, interval)
+		if !errors.Is(err, errWatchUnsupported) {
+			log.Printf("watch: fanotify unavailable (%v), switching to inotify", err)
 		}
-		watchRootsPolling(roots, interval, hub, stop)
+		if ierr := watchRootsInotify(roots, hub, stop); ierr != nil {
+			if errors.Is(ierr, errWatchUnsupported) {
+				log.Printf("watch: using polling every %s", interval)
+			} else {
+				log.Printf("watch: inotify unavailable (%v), falling back to polling every %s", ierr, interval)
+			}
+			watchRootsPolling(roots, interval, hub, stop)
+		}
 	}
 }
 
