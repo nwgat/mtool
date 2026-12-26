@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 func formatBytes(n int64) string {
@@ -76,13 +77,14 @@ func (s *statusLine) update(msg string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	n := utf8.RuneCountInString(msg)
 	pad := ""
-	if len(msg) < s.lastLen {
-		pad = strings.Repeat(" ", s.lastLen-len(msg))
+	if n < s.lastLen {
+		pad = strings.Repeat(" ", s.lastLen-n)
 	}
 	fmt.Fprintf(s.w, "\r%s%s", msg, pad)
-	if len(msg) > s.lastLen {
-		s.lastLen = len(msg)
+	if n > s.lastLen {
+		s.lastLen = n
 	}
 }
 
@@ -381,7 +383,7 @@ func runSync(ctx context.Context, opts syncOptions) error {
 			return ctx.Err()
 		case <-notifyCh:
 			log.Printf("push received: server reported new or updated files")
-			if err := doOnce(true); err != nil {
+			if err := doOnce(false); err != nil {
 				scheduleRetry(err)
 			} else {
 				clearRetry()
@@ -531,8 +533,6 @@ func syncOnce(ctx context.Context, client *http.Client, opts syncOptions, prevET
 		if action == "skip" {
 			if opts.dry {
 				log.Printf("dry-run: skip: %s -> %s (%s, up to date)", entry.Path, finalDest, formatBytes(entry.Size))
-			} else {
-				log.Printf("skip: %s (%s, up to date)", path.Base(entry.Path), formatBytes(entry.Size))
 			}
 			stats.Skipped++
 			continue

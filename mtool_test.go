@@ -870,6 +870,78 @@ func TestStatusLine(t *testing.T) {
 			t.Fatalf("unexpected log fallback output:\n got: %q\nwant: %q", buf.String(), want)
 		}
 	})
+
+	t.Run("in-place handles multibyte filenames before done", func(t *testing.T) {
+		var buf bytes.Buffer
+		log.SetOutput(&buf)
+		log.SetFlags(0)
+
+		s := &statusLine{w: &buf, inPlace: true}
+		longMsg := "download: ééé.mkv (3.4 GiB)"
+		shortMsg := "progress: ok"
+		doneMsg := "done: ééé.mkv (3.4 GiB) in 1s (3.4 GiB/s)"
+
+		s.update(longMsg)
+		s.update(shortMsg)
+		s.done(doneMsg)
+
+		longRunes := len([]rune(longMsg))
+		shortRunes := len([]rune(shortMsg))
+		wantPad := strings.Repeat(" ", longRunes-shortRunes)
+		wantClear := "\r" + strings.Repeat(" ", longRunes) + "\r"
+		want := "\r" + longMsg + "\r" + shortMsg + wantPad + wantClear + doneMsg + "\n"
+		if buf.String() != want {
+			t.Fatalf("unexpected multibyte in-place output:\n got: %q\nwant: %q", buf.String(), want)
+		}
+	})
+}
+
+func TestSyncOnceOmitsSkipLogs(t *testing.T) {
+	src := t.TempDir()
+	dst := t.TempDir()
+	content := []byte("already synced payload")
+	if err := os.WriteFile(filepath.Join(src, "old.bin"), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "old.bin"), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	handler, err := newServerHandler(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	origOut := log.Writer()
+	origFlags := log.Flags()
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(origOut)
+		log.SetFlags(origFlags)
+	}()
+
+	opts := syncOptions{
+		serverURL:   srv.URL,
+		dir:         dst,
+		workers:     2,
+		chunkMB:     1,
+		thresholdMB: 1,
+		onConflict:  "overwrite",
+	}
+	stats, _, err := syncOnce(t.Context(), srv.Client(), opts, "", nil)
+	if err != nil {
+		t.Fatalf("syncOnce failed: %v", err)
+	}
+	if stats.Skipped != 1 {
+		t.Fatalf("expected stats.Skipped=1, got %d", stats.Skipped)
+	}
+	if strings.Contains(buf.String(), "skip: old.bin") {
+		t.Fatalf("expected non-dry syncOnce to omit per-file skip log, got:\n%s", buf.String())
+	}
 }
 
 func TestMtoolDirDefaultsAndInternalFilter(t *testing.T) {
