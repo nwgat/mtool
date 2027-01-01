@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -29,7 +30,13 @@ type serveOptions struct {
 	keyPath       string
 	push          bool
 	watchInterval time.Duration
-	cachePath     string
+	cachePath        string
+	webuiAddr        string
+	webuiAcmeIP      string
+	webuiAcmeHTTP    string
+	webuiAcmeDir     string
+	webuiAcmeStaging bool
+	debug            bool
 }
 
 type eventHub struct {
@@ -65,6 +72,12 @@ func (h *eventHub) broadcast(msg string) int {
 			// Client already has a pending notification; coalesce.
 		}
 	}
+	return len(h.clients)
+}
+
+func (h *eventHub) clientCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	return len(h.clients)
 }
 
@@ -167,11 +180,36 @@ func newServerHandlerForRoots(roots []serveRoot, cachePath string, watchInterval
 	}
 
 	hub := newEventHub()
+	startedAt := time.Now()
 	if watchInterval > 0 {
 		go watchRoots(mb.roots, watchInterval, hub, stop)
 	}
 
 	mux := http.NewServeMux()
+	if err := registerWebUI(mux); err != nil {
+		return nil, err
+	}
+
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		entries, _, pending, err := mb.buildFast()
+		if err != nil {
+			http.Error(w, "failed to read status: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		var totalSize int64
+		for _, e := range entries {
+			totalSize += e.Size
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"files":         len(entries),
+			"totalSize":     totalSize,
+			"pendingHashes": len(pending),
+			"pushClients":   hub.clientCount(),
+			"uptimeSeconds": int64(time.Since(startedAt).Seconds()),
+		})
+	})
 	mux.HandleFunc("GET /manifest.json", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		log.Printf("%s requested file list", r.RemoteAddr)
@@ -387,7 +425,91 @@ func runServe(opts serveOptions) error {
 		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 	}
 
-	log.Printf("mtool serve listening on https://%s (mTLS required, push=%v) serving %s", opts.addr, opts.push, formatServeRoots(roots))
+	var webuiAcmeResolvedIP string
+	if opts.webuiAddr != "" {
+		var webuiTLS *tls.Config
+		if opts.webuiAcmeIP != "" {
+			mgr, err := newACMEManager(acmeOptions{
+				ip:       opts.webuiAcmeIP,
+				httpAddr: opts.webuiAcmeHTTP,
+				cacheDir: opts.webuiAcmeDir,
+				staging:  opts.webuiAcmeStaging,
+			})
+			if err != nil {
+				return fmt.Errorf("webui ACME: %w", err)
+			}
+			webuiAcmeResolvedIP = mgr.ip.String()
+			chalSrv := &http.Server{
+				Addr:              mgr.opts.httpAddr,
+				Handler:           mgr.challengeHandler(),
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			go func() {
+				log.Printf("acme: http-01 challenge server listening on http://%s", mgr.opts.httpAddr)
+				if err := chalSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					log.Printf("acme: challenge server error: %v", err)
+				}
+			}()
+			defer chalSrv.Close()
+
+			acmeCtx, cancelACME := context.WithCancel(context.Background())
+			defer cancelACME()
+			if err := mgr.ensureCert(acmeCtx); err != nil {
+				return fmt.Errorf("acme certificate issuance failed: %w", err)
+			}
+			go mgr.runRenewalLoop(acmeCtx)
+
+			webuiTLS = &tls.Config{
+				MinVersion:     tls.VersionTLS12,
+				NextProtos:     []string{"http/1.1"},
+				GetCertificate: mgr.getCertificate,
+				ClientAuth:     tls.NoClientCert,
+			}
+		} else {
+			var err error
+			webuiTLS, err = newWebUITLSConfig()
+			if err != nil {
+				return fmt.Errorf("webui TLS config: %w", err)
+			}
+			webuiTLS.NextProtos = []string{"http/1.1"}
+		}
+		webuiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if opts.debug {
+				log.Printf("webui: %s %s %s (proto=%s)", r.RemoteAddr, r.Method, r.URL.Path, r.Proto)
+			}
+			handler.ServeHTTP(w, r)
+		})
+		webuiSrv := &http.Server{
+			Addr:              opts.webuiAddr,
+			Handler:           webuiHandler,
+			TLSConfig:         webuiTLS,
+			ReadHeaderTimeout: 15 * time.Second,
+			ErrorLog:          newServerErrorLog(log.Writer()),
+		}
+		go func() {
+			if webuiAcmeResolvedIP != "" {
+				log.Printf("mtool webui listening on https://%s (Let's Encrypt IP cert for %s, no mTLS)", formatListenAddr(opts.webuiAddr, webuiAcmeResolvedIP), webuiAcmeResolvedIP)
+			} else {
+				log.Printf("mtool webui listening on https://%s (self-signed TLS, no mTLS)", opts.webuiAddr)
+			}
+			if err := webuiSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("mtool webui error: %v", err)
+			}
+		}()
+		defer webuiSrv.Close()
+	}
+
+	log.Printf("mtool serve listening on https://%s (mTLS required, push=%v) serving %s", formatListenAddr(opts.addr, webuiAcmeResolvedIP), opts.push, formatServeRoots(roots))
 	// Cert and key are already loaded in tlsCfg.Certificates.
 	return srv.ListenAndServeTLS("", "")
+}
+
+func formatListenAddr(addr, resolvedIP string) string {
+	if resolvedIP != "" && strings.HasPrefix(addr, ":") {
+		if strings.Contains(resolvedIP, ":") {
+			return "[" + resolvedIP + "]" + addr
+		}
+		return resolvedIP + addr
+	}
+	return addr
 }

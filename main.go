@@ -154,6 +154,12 @@ func cmdServe(args []string) error {
 	fs.BoolVar(&opts.push, "push", opts.push, "enable SSE push notifications for new/changed files")
 	fs.StringVar(&watchStr, "watch-interval", watchStr, "polling fallback interval when fanotify/inotify are unavailable (0 disables watching)")
 	fs.StringVar(&opts.cachePath, "cache", opts.cachePath, "path to checksum cache file (empty disables)")
+	fs.StringVar(&opts.webuiAddr, "webui-addr", opts.webuiAddr, "optional HTTPS address for Web UI without mTLS (e.g. :21023 or 127.0.0.1:21023)")
+	fs.StringVar(&opts.webuiAcmeIP, "webui-acme-ip", opts.webuiAcmeIP, "public IPv4/IPv6 (or 'auto') for Let's Encrypt shortlived IP certificate")
+	fs.StringVar(&opts.webuiAcmeHTTP, "webui-acme-http", defaultACMEHTTPAddr, "listen address for ACME http-01 challenge server")
+	fs.StringVar(&opts.webuiAcmeDir, "webui-acme-dir", defaultACMEDir, "directory to store ACME account key and issued certificate")
+	fs.BoolVar(&opts.webuiAcmeStaging, "webui-acme-staging", false, "use Let's Encrypt staging directory for Web UI ACME")
+	fs.BoolVar(&opts.debug, "debug", false, "enable verbose debug logging (e.g. Web UI requests)")
 	fs.BoolVar(&daemon, "d", daemon, "run in the background (daemonize)")
 	fs.StringVar(&logPath, "log", logPath, "log file path when running with -d")
 	if err := fs.Parse(args); err != nil {

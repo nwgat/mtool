@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -1549,5 +1550,71 @@ func TestServerErrorLogHidesNonTLSHandshake(t *testing.T) {
 	errLog.Print(other)
 	if !strings.Contains(buf.String(), other) {
 		t.Fatalf("expected other TLS handshake error to be logged, got: %q", buf.String())
+	}
+}
+
+func TestWebUIAndStatus(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello webui"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	handler, err := newServerHandlerWithCache(dir, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	// Root serves Web UI HTML.
+	resp, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("GET / Content-Type = %q, want text/html", ct)
+	}
+	if !strings.Contains(string(body), "mtool") {
+		t.Fatalf("GET / body missing mtool title")
+	}
+
+	// Static assets are served.
+	for _, asset := range []string{"/webui/style.css", "/webui/app.js"} {
+		resp, err := http.Get(srv.URL + asset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", asset, resp.StatusCode)
+		}
+	}
+
+	// Status API returns JSON summary.
+	resp, err = http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/status status = %d, want 200", resp.StatusCode)
+	}
+	var status struct {
+		Files         int   `json:"files"`
+		TotalSize     int64 `json:"totalSize"`
+		PendingHashes int   `json:"pendingHashes"`
+		PushClients   int   `json:"pushClients"`
+		UptimeSeconds int64 `json:"uptimeSeconds"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+		t.Fatalf("decode /api/status: %v", err)
+	}
+	if status.Files != 1 || status.TotalSize != int64(len("hello webui")) {
+		t.Fatalf("unexpected /api/status payload: %+v", status)
 	}
 }
