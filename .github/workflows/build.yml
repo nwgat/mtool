@@ -81,3 +81,31 @@ jobs:
         with:
           name: mtool-windows-amd64
           path: dist/mtool-windows-amd64.exe
+
+  release:
+    needs: [test, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum mtool-linux-amd64 mtool-windows-amd64.exe > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/mtool-linux-amd64
+            dist/mtool-windows-amd64.exe
+            dist/SHA256SUMS
