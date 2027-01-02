@@ -1559,7 +1559,27 @@ func TestWebUIAndStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handler, err := newServerHandlerWithCache(dir, "", 0, nil)
+	// Disabled by default.
+	disabledHandler, err := newServerHandlerWithCache(dir, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabledSrv := httptest.NewServer(disabledHandler)
+	defer disabledSrv.Close()
+	if resp, err := http.Get(disabledSrv.URL + "/"); err != nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET / with webui disabled status = %d, want 404", resp.StatusCode)
+		}
+	}
+
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := newServerHandlerForRootsWithWebUI([]serveRoot{{path: absDir}}, "", 0, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}

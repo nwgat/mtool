@@ -31,6 +31,7 @@ type serveOptions struct {
 	push          bool
 	watchInterval time.Duration
 	cachePath        string
+	webui            bool
 	webuiAddr        string
 	webuiAcmeIP      string
 	webuiAcmeHTTP    string
@@ -174,6 +175,10 @@ func newServerHandlerWithCache(dir, cachePath string, watchInterval time.Duratio
 }
 
 func newServerHandlerForRoots(roots []serveRoot, cachePath string, watchInterval time.Duration, stop <-chan struct{}) (http.Handler, error) {
+	return newServerHandlerForRootsWithWebUI(roots, cachePath, watchInterval, stop, false)
+}
+
+func newServerHandlerForRootsWithWebUI(roots []serveRoot, cachePath string, watchInterval time.Duration, stop <-chan struct{}, enableWebUI bool) (http.Handler, error) {
 	mb, err := newManifestBuilderForRoots(roots, cachePath)
 	if err != nil {
 		return nil, err
@@ -186,30 +191,32 @@ func newServerHandlerForRoots(roots []serveRoot, cachePath string, watchInterval
 	}
 
 	mux := http.NewServeMux()
-	if err := registerWebUI(mux); err != nil {
-		return nil, err
-	}
+	if enableWebUI {
+		if err := registerWebUI(mux); err != nil {
+			return nil, err
+		}
 
-	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
-		entries, _, pending, err := mb.buildFast()
-		if err != nil {
-			http.Error(w, "failed to read status: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		var totalSize int64
-		for _, e := range entries {
-			totalSize += e.Size
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"files":         len(entries),
-			"totalSize":     totalSize,
-			"pendingHashes": len(pending),
-			"pushClients":   hub.clientCount(),
-			"uptimeSeconds": int64(time.Since(startedAt).Seconds()),
+		mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+			entries, _, pending, err := mb.buildFast()
+			if err != nil {
+				http.Error(w, "failed to read status: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+			var totalSize int64
+			for _, e := range entries {
+				totalSize += e.Size
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files":         len(entries),
+				"totalSize":     totalSize,
+				"pendingHashes": len(pending),
+				"pushClients":   hub.clientCount(),
+				"uptimeSeconds": int64(time.Since(startedAt).Seconds()),
+			})
 		})
-	})
+	}
 	mux.HandleFunc("GET /manifest.json", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		log.Printf("%s requested file list", r.RemoteAddr)
@@ -408,7 +415,8 @@ func runServe(opts serveOptions) error {
 		}
 	}
 
-	handler, err := newServerHandlerForRoots(roots, opts.cachePath, watchInterval, stop)
+	enableWebUI := opts.webui || opts.webuiAddr != ""
+	handler, err := newServerHandlerForRootsWithWebUI(roots, opts.cachePath, watchInterval, stop, enableWebUI)
 	if err != nil {
 		return err
 	}
